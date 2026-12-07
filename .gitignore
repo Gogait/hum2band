@@ -1,0 +1,26 @@
+# ---- 运行时环境（由 scripts/setup_assets.ps1 生成） ----
+python311/
+.venv/
+.venv-omr/
+
+# ---- Python 缓存 ----
+__pycache__/
+*.py[cod]
+
+# ---- 运行时输出与用户工程 ----
+out/*
+projects/*
+
+# ---- 大体积第三方资源（由 scripts/setup_assets.ps1 下载） ----
+vendor/instruments/
+vendor/bin/
+
+# ---- 内部文档（仅本地保留，不公开） ----
+立项书.md
+立项调研-不公开.md
+
+# ---- 系统与临时文件 ----
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
