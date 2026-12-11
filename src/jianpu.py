@@ -1,6 +1,6 @@
 """简谱文本解析与序列化器
 
-本模块由 hum2band 独立维护，负责简谱文本的解析与序列化。
+来源：早期复制自 score2audio/src/jianpu.py，现由 hum2band 独立维护与演进。
 
 语法（贴近手写简谱）：
 
@@ -223,30 +223,6 @@ def melody_fingerprint(score: Score) -> tuple:
     )
 
 
-def pure_melody_copy(score: Score) -> Score:
-    """抽取不含任何左手伴奏/和弦的纯原谱副本（供『原谱编辑器』与『仅听原谱』使用）。"""
-    import copy as _copy
-    rh_notes = [_copy.deepcopy(n) for n in score.notes if n.voice != "LH"]
-    return Score(
-        title=score.title,
-        tempo=score.tempo,
-        meter=score.meter,
-        key=score.key,
-        octave=score.octave,
-        notes=rh_notes,
-        warnings=list(score.warnings),
-        comments=list(score.comments),
-        lyrics=list(score.lyrics),
-        chords_raw=[],
-        sections=list(score.sections),
-        lh_shift=0,
-        lh_custom_bars=set(),
-        bar_spans=list(score.bar_spans),
-        bar_styles=dict(score.bar_styles),
-        endings=dict(score.endings),
-    )
-
-
 def bar_spans_of(score: Score) -> list[tuple[float, float, tuple[int, int]]]:
     """返回每小节的精确 (起始拍, 结束拍, (分子, 分母))；优先保留谱面原始小节线与变拍。"""
     if score.bar_spans:
@@ -262,12 +238,24 @@ def bar_spans_of(score: Score) -> list[tuple[float, float, tuple[int, int]]]:
 
 def bar_index_of(spans: list[tuple[float, float, tuple[int, int]]], beat: float) -> int:
     """给定拍位，返回所属小节索引（0-based）。"""
-    if not spans:
+    n = len(spans)
+    if n == 0:
         return 0
-    for i, (lo, hi, _m) in enumerate(spans):
-        if lo - 1e-5 <= beat < hi - 1e-5:
-            return i
-    return 0 if beat < spans[0][0] else len(spans) - 1
+    if beat < spans[0][0] - 1e-5:
+        return 0
+    if beat >= spans[-1][1] - 1e-5:
+        return n - 1
+    lo_i, hi_i = 0, n - 1
+    while lo_i <= hi_i:
+        mid = (lo_i + hi_i) >> 1
+        a, b, _m = spans[mid]
+        if beat < a - 1e-5:
+            hi_i = mid - 1
+        elif beat >= b - 1e-5:
+            lo_i = mid + 1
+        else:
+            return mid
+    return max(0, min(n - 1, lo_i))
 
 
 def _dur_value(marks: str, dotted: bool) -> float:
@@ -312,6 +300,8 @@ def _expand_tie_tokens(raw_tokens: list[str]) -> list[tuple[str, bool, bool]]:
 
 
 def parse(text: str) -> Score:
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
     sc = Score()
     voice = "RH"
     first_voice: str | None = None
@@ -711,7 +701,6 @@ def dumps(score: Score, chords_line: str | None = None) -> str:
 
     保证精确时值往返（非标准时值自动用连音 ~ 拆分），按每行 4 小节带 `|` 排版。
     """
-    bar_len = score.meter[0] * 4.0 / max(score.meter[1], 1)
     lines = [
         f"@title {score.title}",
         f"@tempo {score.tempo}",
@@ -803,7 +792,7 @@ def dumps(score: Score, chords_line: str | None = None) -> str:
                 written_d = round(n.dur * 1.5, 6)
                 bi = bar_index_of(spans, beat)
                 segs = _format_token(tok, written_d)
-                piece = segs[0][1]
+                piece = " ".join(p for _, p in segs)
                 buckets[bi].append(f"3({n_pre}{piece}{n_suf})")
                 beat = round(beat + n.dur, 6)
                 continue
@@ -955,8 +944,8 @@ def rh_lyric_notes(score: Score) -> list[Note]:
 def tokenize_lyric_input(raw: str) -> list[str]:
     """解析用户或 `@w` 行的歌词槽位序列：
     - 空槽记号 `/` 或 `_` 返回 `""`；
-    - 空格分隔的词（如 `春 风 又 绿 / 江，`）逐项保留；
-    - 无空格的连续中文（如 `春风又绿/江南岸，`）自动按「单汉字+附着标点」切分。
+    - 空格分隔的词（如 `人 都 说 / 小，`）逐项保留；
+    - 无空格的连续中文（如 `人都说咱岛儿/小，`）自动按「单汉字+附着标点」切分。
     """
     s = (raw or "").strip()
     if not s:

@@ -40,8 +40,9 @@ def main() -> int:
                     help="即兴加花程度 0.0~1.0（0 关闭，默认 0.5）")
     ap.add_argument("--intro", default="none", choices=("none", "cue", "2bar", "4bar"),
                     help="开口定音前奏：none(无)/cue(1小节给音和弦)/2bar(2小节前奏)/4bar(4小节前奏)")
-    ap.add_argument("--omr-mode", default="auto", choices=("auto", "staff", "jianpu_ocr", "dolce"),
-                    help="图片/PDF 识谱模式：自动判别 / 五线谱(homr) / 简谱图片(OCR) / Dolce OMR")
+    ap.add_argument("--omr-mode", default="auto",
+                    choices=("auto", "jianpu_cv", "jianpu_dolce", "jianpu_ocr", "staff", "dolce"),
+                    help="图片/PDF 识谱模式：自动择优 / 简谱拍照变拍(CV) / 简谱印刷密集(Dolce) / 五线谱(homr) / Dolce")
     ap.add_argument("--pages", default="all", help="PDF 页码范围（如 all 或 1-2）")
     ap.add_argument("--instruments", default="melody,piano,bass,drums",
                     help="乐器，逗号分隔：melody,piano,bass,drums,strings（默认全乐队）")
@@ -53,6 +54,7 @@ def main() -> int:
                     help="鼓型：基本/抒情/密集")
     ap.add_argument("--no-mp3", action="store_true", help="只出 WAV")
     ap.add_argument("--no-melody", action="store_true", help="只出伴奏，不叠旋律（方便跟唱）")
+    ap.add_argument("--no-repeats", action="store_true", help="忽略反复记号，按谱面线性直通生成")
     ap.add_argument("--stems", action="store_true", help="保留分轨 MIDI/WAV 便于排查")
     ap.add_argument("--analyze", action="store_true", help="跑完输出客观自检表")
     args = ap.parse_args()
@@ -72,7 +74,8 @@ def main() -> int:
     kind = importer.file_kind(args.input)
     try:
         if kind == "jianpu":
-            text = open(args.input, encoding="utf-8").read()
+            with open(args.input, encoding="utf-8-sig") as f:
+                text = f.read()
             gen_cb = progress
         else:
             def imp_cb(f: float, m: str) -> None:
@@ -101,6 +104,7 @@ def main() -> int:
                                 parts=parts, texture=args.texture,
                                 bass_mode=args.bass_mode, drum_mode=args.drum_mode,
                                 improv=args.improv, intro=args.intro,
+                                follow_repeats=not args.no_repeats,
                                 source_path=args.input, progress=gen_cb)
     except ValueError as e:
         print(f"输入有误：{e}")

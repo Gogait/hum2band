@@ -1,9 +1,10 @@
 """多轨音符事件模型 + 多轨 SMF 写入
 
-按"一首歌 = 若干轨，每轨一个通道 + 一个音色"组织，可同时渲染钢琴、贝斯、鼓等多轨。
+改造自 score2audio/src/midi_io.py：原版把所有音符写进**单个轨道、单个通道**，
+那样只能渲染一架钢琴，写不出贝斯和鼓。这里按"一首歌 = 若干轨，每轨一个通道 + 一个音色"重写。
 
 约定：
-  - 时间单位统一为**拍**，写入时按 PPQ=480 换成 tick
+  - 时间单位统一为**拍**（和 score2audio 一致），写入时按 PPQ=480 换成 tick
   - 鼓固定走通道 10（SMF 里索引 9），音高按 GM 鼓映射
   - 同一 tick 先 note-off 再 note-on，避免叠音卡住
 """
@@ -103,18 +104,35 @@ def _note_track(t: Track) -> bytes:
     if t.channel != DRUM_CHANNEL:
         body += _varint(0) + bytes([0xC0 | ch, t.program & 0x7F])
 
-    raw: list[tuple[int, int, int, int]] = []
     # kind: 0=note-off, 1=CC, 2=note-on（同 tick 先抬键、再踩踏板/控制、再落键）
+    # 按音高清理同音重叠区间，保证永不向 sfizz/FluidSynth 写出叠音死锁（stuck note）
+    by_pitch: dict[int, list[tuple[int, int, int]]] = {}
     for e in t.events:
-        on = int(round(e.start * PPQ))
-        off = int(round((e.start + e.dur) * PPQ))
-        if off <= on:
-            off = on + 1
-        raw.append((on, 2, e.pitch, e.vel))
-        raw.append((off, 0, e.pitch, 0))
+        on = max(0, int(round(e.start * PPQ)))
+        off = max(on + 1, int(round((e.start + max(0.0, e.dur)) * PPQ)))
+        pitch = max(0, min(127, int(e.pitch)))
+        vel = max(1, min(127, int(e.vel)))
+        by_pitch.setdefault(pitch, []).append((on, off, vel))
+
+    raw: list[tuple[int, int, int, int]] = []
+    for pitch, ivs in by_pitch.items():
+        ivs.sort(key=lambda x: (x[0], x[1]))
+        cleaned: list[list[int]] = []
+        for on, off, vel in ivs:
+            if cleaned and on <= cleaned[-1][0]:
+                # 同 tick 重复触发：合并为单次起音，取较大力度与较长时值
+                cleaned[-1][1] = max(cleaned[-1][1], off)
+                cleaned[-1][2] = max(cleaned[-1][2], vel)
+            else:
+                if cleaned and cleaned[-1][1] > on:
+                    cleaned[-1][1] = max(cleaned[-1][0] + 1, on)
+                cleaned.append([on, max(on + 1, off), vel])
+        for on, off, vel in cleaned:
+            raw.append((on, 2, pitch, vel))
+            raw.append((off, 0, pitch, 0))
     for cc in t.ccs:
         tick = max(0, int(round(cc.start * PPQ)))
-        raw.append((tick, 1, cc.cc, cc.val))
+        raw.append((tick, 1, max(0, min(127, int(cc.cc))), max(0, min(127, int(cc.val)))))
     raw.sort(key=lambda x: (x[0], x[1]))
 
     last = 0
@@ -122,9 +140,9 @@ def _note_track(t: Track) -> bytes:
         body += _varint(tick - last)
         last = tick
         if kind == 1:
-            body += bytes([0xB0 | ch, d1 & 0x7F, d2 & 0x7F])
+            body += bytes([0xB0 | ch, d1, d2])
         else:
-            body += bytes([(0x90 if kind == 2 else 0x80) | ch, d1 & 0x7F, d2 & 0x7F])
+            body += bytes([(0x90 if kind == 2 else 0x80) | ch, d1, d2])
     body += _varint(0) + b"\xff\x2f\x00"
     return _chunk(b"MTrk", bytes(body))
 

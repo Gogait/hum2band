@@ -41,7 +41,9 @@ MMSYSERR_ALLOCATED = 4
 
 
 def _msg(status: int, d1: int = 0, d2: int = 0) -> int:
-    return status | ((d1 & 0x7F) << 8) | ((d2 & 0x7F) << 16)
+    b1 = max(0, min(127, int(d1)))
+    b2 = max(0, min(127, int(d2)))
+    return status | (b1 << 8) | (b2 << 16)
 
 
 def _open_midi_with_retry(retries: int = 6, wait_s: float = 0.03) -> tuple[ctypes.c_void_p | None, int]:
@@ -102,15 +104,16 @@ class AudioPreview:
         self._cache: dict[str, str] = {}
         self._lock = threading.Lock()
         self._render_seq = 0
+        self._current_wav: str = ""
         self.tempo = 100
         self.bar_len = 4.0
         self.total_ms = 0
         self._playing = False
-        self._rendering = False
 
     def cached_wav(self, song) -> str | None:
         sig = song_signature(song)
-        path = self._cache.get(sig)
+        with self._lock:
+            path = self._cache.get(sig)
         if path and os.path.exists(path):
             return path
         return None
@@ -118,23 +121,49 @@ class AudioPreview:
     def render_for_preview(self, song, progress=None) -> str:
         """若缓存未命中则用 pipeline.render_song_wav 渲染（与成品完全同一套引擎）。"""
         sig = song_signature(song)
-        existing = self._cache.get(sig)
+        with self._lock:
+            existing = self._cache.get(sig)
         if existing and os.path.exists(existing):
             return existing
         os.makedirs(self._dir, exist_ok=True)
         out_wav = os.path.join(self._dir, f"prev_{sig}.wav")
-        pipeline.render_song_wav(song, out_wav, progress=progress)
-        # 最多保留最近 6 份缓存避免占盘
-        self._cache[sig] = out_wav
-        if len(self._cache) > 6:
-            old_k = next(iter(self._cache))
-            if old_k != sig:
-                old_p = self._cache.pop(old_k, "")
-                try:
-                    if old_p and os.path.exists(old_p):
-                        os.remove(old_p)
-                except OSError:
-                    pass
+        # 原子写入临时文件再替换，避免并发试听线程读写同一 WAV 冲突
+        fd, tmp_wav = tempfile.mkstemp(prefix=f"tmp_{sig}_", suffix=".wav", dir=self._dir)
+        os.close(fd)
+        try:
+            pipeline.render_song_wav(song, tmp_wav, progress=progress)
+            try:
+                os.replace(tmp_wav, out_wav)
+            except OSError:
+                # 若旧文件恰好被 MCI 占用，直接使用本次渲染文件
+                out_wav = tmp_wav
+        except Exception:
+            try:
+                if os.path.exists(tmp_wav):
+                    os.remove(tmp_wav)
+            except OSError:
+                pass
+            raise
+        # 最多保留最近 6 份缓存避免占盘（不驱逐当前正在播放的文件）
+        to_remove: list[str] = []
+        with self._lock:
+            self._cache[sig] = out_wav
+            while len(self._cache) > 6:
+                victim_k = next(
+                    (k for k, p in self._cache.items() if k != sig and p != self._current_wav),
+                    None,
+                )
+                if victim_k is None:
+                    break
+                old_p = self._cache.pop(victim_k, "")
+                if old_p:
+                    to_remove.append(old_p)
+        for old_p in to_remove:
+            try:
+                if os.path.exists(old_p):
+                    os.remove(old_p)
+            except OSError:
+                pass
         return out_wav
 
     def play_wav(self, wav_path: str, tempo: int, meter: tuple[int, int],
@@ -162,16 +191,18 @@ class AudioPreview:
         if self.total_ms > 0 and from_ms >= self.total_ms:
             from_ms = max(0, self.total_ms - 500)
 
+        def _clamped_to(raw_to: int) -> int:
+            t_ms = max(from_ms + 200, raw_to)
+            if self.total_ms > 0:
+                t_ms = min(self.total_ms, t_ms)
+            return t_ms
+
         if end_beat is not None and end_beat > sb:
-            to_ms = int(round(end_beat * spb_ms)) + 450
-            if self.total_ms > 0:
-                to_ms = min(self.total_ms, to_ms)
-            cmd = f"play {self.ALIAS} from {from_ms} to {max(from_ms + 200, to_ms)}"
+            to_ms = _clamped_to(int(round(end_beat * spb_ms)) + 450)
+            cmd = f"play {self.ALIAS} from {from_ms} to {to_ms}" if to_ms > from_ms else f"play {self.ALIAS} from {from_ms}"
         elif bars > 0:
-            to_ms = int(round((sb + bars * self.bar_len) * spb_ms)) + 450
-            if self.total_ms > 0:
-                to_ms = min(self.total_ms, to_ms)
-            cmd = f"play {self.ALIAS} from {from_ms} to {max(from_ms + 200, to_ms)}"
+            to_ms = _clamped_to(int(round((sb + bars * self.bar_len) * spb_ms)) + 450)
+            cmd = f"play {self.ALIAS} from {from_ms} to {to_ms}" if to_ms > from_ms else f"play {self.ALIAS} from {from_ms}"
         else:
             cmd = f"play {self.ALIAS} from {from_ms}"
 
@@ -179,21 +210,27 @@ class AudioPreview:
         if rc != 0:
             _mci(f"close {self.ALIAS}")
             return f"试听播放失败：{err}"
+        with self._lock:
+            self._current_wav = wav_path
         self._playing = True
         return ""
 
     def stop(self) -> None:
-        self._render_seq += 1
+        with self._lock:
+            self._render_seq += 1
+            self._current_wav = ""
         self._playing = False
         _mci(f"stop {self.ALIAS}")
         _mci(f"close {self.ALIAS}")
 
     def next_seq(self) -> int:
-        self._render_seq += 1
-        return self._render_seq
+        with self._lock:
+            self._render_seq += 1
+            return self._render_seq
 
     def is_current_seq(self, seq: int) -> bool:
-        return seq == self._render_seq
+        with self._lock:
+            return seq == self._render_seq
 
     def playing(self) -> bool:
         if not self._playing:
@@ -237,7 +274,7 @@ class MidiPreview:
         if not pitches:
             return
         self.stop()
-        h, rc = _open_midi_with_retry(retries=2, wait_s=0.02)
+        h, _rc = _open_midi_with_retry(retries=2, wait_s=0.02)
         if h is None:
             return
         ev = self._stop = threading.Event()

@@ -9,8 +9,8 @@
 
 from __future__ import annotations
 
+import glob
 import os
-import re
 import subprocess
 import tempfile
 
@@ -57,30 +57,6 @@ def omr_to_musicxml(src_path: str, out_xml: str, kind: str = "auto") -> str:
     return out_xml
 
 
-def omr_extract_lyrics(src_path: str) -> list[str]:
-    """用 Dolce OMR 快速提取简谱图片中的中文歌词（供和弦终止式参考），失败时静默返回空列表。"""
-    if not available():
-        return []
-    try:
-        with tempfile.TemporaryDirectory(prefix="h2b_dly_") as td:
-            out123 = os.path.join(td, "out.123")
-            r = _run(["omr", os.path.abspath(src_path), "--kind=jianpu", "-f", "123", "-o", out123],
-                     timeout=45)
-            if r.returncode != 0 or not os.path.isfile(out123):
-                return []
-            raw = open(out123, encoding="utf-8", errors="replace").read()
-            lyrics: list[str] = []
-            for ln in raw.splitlines():
-                s = ln.strip()
-                if s.startswith("w:"):
-                    body = s[2:].replace("/", "").replace("_", "").strip()
-                    if any("\u4e00" <= ch <= "\u9fff" for ch in body):
-                        lyrics.append(body)
-            return lyrics
-    except Exception:
-        return []
-
-
 def convert_to_musicxml(src_path: str, out_xml: str) -> str:
     """用 Dolce 把 .123 / .abc / .jpwabc / .jcx / .jps / .jly 转为 MusicXML。"""
     r = _run(["convert", os.path.abspath(src_path), "-f", "musicxml", "-o", os.path.abspath(out_xml)],
@@ -95,7 +71,7 @@ def _dur_to_123(tok: str, dur: float) -> str:
     """把 (音高串, 拍数) 写成 Dolce 123 格式记号（非标准时值自动用 `~` 连音）。"""
     parts = jianpu._decompose_dur(dur)
     out = []
-    for idx, (d, m) in enumerate(parts):
+    for idx, (_d, m) in enumerate(parts):
         if tok == "0":
             if m.startswith("-"):
                 out.append(" ".join(["0"] * (1 + len(m))))
@@ -270,6 +246,7 @@ def score_to_123(score: jianpu.Score, harmony=None,
                 return raw_tok
 
             beat = lo
+            emitted_carry = False
             if carry_notes:
                 cn = carry_notes[-1]
                 c_end = min(hi, cn.start + cn.dur)
@@ -289,6 +266,7 @@ def score_to_123(score: jianpu.Score, harmony=None,
                     # Dolce `w:` 需要把跨小节延音头计为空槽 `/`
                     lyric_notes_bar.append(jianpu.Note(lo, c_dur, list(cn.pitches), cn.voice))
                     beat = round(lo + c_dur, 6)
+                    emitted_carry = True
             for idx_n, n in enumerate(b_notes):
                 if n.start > beat + 1e-4:
                     toks.append(_dur_to_123("0", n.start - beat))
@@ -312,7 +290,7 @@ def score_to_123(score: jianpu.Score, harmony=None,
                         seg = seg + ")"
                     lyric_notes_bar.append(n)
                 ch_tag = ""
-                if idx_n == 0 and not carry_notes and bar_chords:
+                if idx_n == 0 and not emitted_carry and bar_chords:
                     ch_tag = f'"{bar_chords[0].name}"'
                 elif (ch_mid_beat is not None and not second_ch_emitted
                       and n.start >= ch_mid_beat - 1e-4):
@@ -379,6 +357,12 @@ def render_preview_pages(score: jianpu.Score, harmony, out_dir: str,
         view=view,
     )
     os.makedirs(out_dir, exist_ok=True)
+    # 清理旧预览页，避免复用目录时短曲目拾取上一次残留的 page-2.png+
+    for stale in glob.glob(os.path.join(out_dir, "page*.png")):
+        try:
+            os.remove(stale)
+        except OSError:
+            pass
     in_123 = os.path.join(out_dir, "preview.123")
     out_png = os.path.join(out_dir, "page.png")
     with open(in_123, "w", encoding="utf-8") as f:

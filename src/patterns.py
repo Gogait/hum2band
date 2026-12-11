@@ -28,14 +28,6 @@ STYLES = {
     "bright":  {"piano": "broken",  "bass": "octave",     "drum": "bright", "move": 0.88},
 }
 
-STYLE_NAMES = {
-    "pop": "流行",
-    "ballad": "抒情",
-    "lyrical": "流动抒情",
-    "guofeng": "古风雅韵",
-    "bright": "轻快",
-}
-
 
 # ---------------------------------------------------------------- 声部排列与连接
 
@@ -181,11 +173,17 @@ def _pedalize_slot(track: Track, ev_start_idx: int, slot_end: float,
         plist.sort(key=lambda x: x.start)
         for idx, e in enumerate(plist):
             cap = release_at
-            if idx + 1 < len(plist):
+            has_next = idx + 1 < len(plist)
+            if has_next:
                 cap = min(cap, plist[idx + 1].start - 0.04)
             target_dur = cap - e.start
-            if target_dur > e.dur:
+            if has_next:
+                # 无论是延音还是缩短，都严格在下一个同音高起音前抬指，彻底避免同音重叠截断
+                e.dur = max(0.05, target_dur)
+            elif target_dur > e.dur:
                 e.dur = target_dur
+            elif e.start + e.dur > release_at and release_at > e.start + 0.05:
+                e.dur = release_at - e.start
 
 
 def _open_arp_notes(lh: int, pcs: tuple[int, ...], hi_cap: int = 72) -> list[int]:
@@ -610,8 +608,8 @@ def bass_slot(track: Track, start: float, dur: float, root_pc: int,
     """贝斯：无重叠、调内经过音、全拍号适配，并随乐段情绪动态调节律动与力度。"""
     cfg = STYLES.get(style, STYLES["pop"])
     b = _bass_note(root_pc, lo=36, hi=47)
-    fifth = b + 7 if b + 7 <= 50 else b - 5
-    up = b + 12 if b + 12 <= 52 else fifth
+    fifth = b + 7 if b + 7 <= 52 else b - 5
+    up = b + 12 if b + 12 <= 57 else fifth
     if mode in ("root", "root_fifth", "octave"):
         pass
     elif energy < 0.38:

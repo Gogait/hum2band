@@ -98,13 +98,20 @@ def merge(paths: list[str], out_path: str) -> dict:
             dst_part = _find_part(base, src_part.get("id"), pi)
             if dst_part is None:
                 continue
+            had_measures = dst_part.find("measure") is not None
             div = _first_divisions(src_part)
             for mi, m in enumerate(src_part.findall("measure")):
                 m = copy.deepcopy(m)
                 if base_div and div and div != base_div:
                     _scale_durations(m, base_div, div)
                     if mi == 0:
-                        _drop_divisions(m)
+                        if had_measures:
+                            _drop_divisions(m)
+                        else:
+                            for attrs in m.findall("attributes"):
+                                d_el = attrs.find("divisions")
+                                if d_el is not None:
+                                    d_el.text = str(base_div)
                 dst_part.append(m)
 
         for dst_part in base.findall("part")[len(src_parts):]:

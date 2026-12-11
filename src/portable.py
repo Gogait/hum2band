@@ -13,10 +13,6 @@ VENV_NAMES = (".venv-omr",)
 PATH_KEYS = ("home", "executable", "command")
 
 
-def base_python(root: str = ROOT) -> str:
-    return os.path.join(root, BASE_NAME, "python.exe")
-
-
 def omr_python(root: str = ROOT) -> str:
     return os.path.join(root, ".venv-omr", "Scripts", "python.exe")
 

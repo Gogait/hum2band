@@ -3,7 +3,7 @@
     钢琴  → sfizz  + Salamander Grand Piano V3   （质量优先）
     贝斯鼓 → FluidSynth + GeneralUserGS.sf2        （够用且省事）
 
-渲染红线：
+红线（继承自 score2audio）：
   1. sfizz 绝不能加 --use-eot，否则最后一个 note-off 处直接截断，钢琴尾音被切掉
   2. 一律用 exe 全路径调用，不依赖 PATH
   3. Windows 下子进程带 CREATE_NO_WINDOW，图形界面渲染时不闪黑框
@@ -68,7 +68,13 @@ def render_band(mid: str, wav: str) -> str:
 
 
 def _run(cmd: list[str], tag: str) -> None:
-    kwargs = {"capture_output": True, "text": True, "timeout": 900}
+    kwargs = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 900,
+    }
     if _NO_WINDOW:
         kwargs["creationflags"] = _NO_WINDOW
     r = subprocess.run(cmd, **kwargs)
@@ -108,6 +114,8 @@ def mix(items: list[tuple[str, float]], out: str, peak: float = 0.90,
         fade_ms: float = 150.0, reverb: float = 0.17, drive: float = 1.08,
         target_rms: float = 0.115) -> list[float]:
     """items = [(wav路径, 目标 RMS)]，返回每路的实际增益（供自检算平衡）。"""
+    if not items:
+        raise ValueError("混音输入为空")
     waves = [_read(p) for p, _ in items]
     sr = waves[0][1]
     n = max(len(a) for a, _ in waves)
@@ -176,9 +184,14 @@ def _limit(x: np.ndarray, sr: int, ceiling: float = 0.92,
     return x * g[:, None]
 
 
-def _room(x: np.ndarray, sr: int, wet: float = 0.17, rt: float = 0.78,
-          seed: int = 7) -> np.ndarray:
-    """音乐厅级立体声自然混响：真实立体声早期反射 + 高频温暖阻尼尾音，按有效 RMS 归一化。"""
+_ROOM_IR_CACHE: dict[tuple[int, float, int], np.ndarray] = {}
+
+
+def _get_room_ir(sr: int, rt: float, seed: int) -> np.ndarray:
+    key = (int(sr), round(float(rt), 4), int(seed))
+    cached = _ROOM_IR_CACHE.get(key)
+    if cached is not None:
+        return cached
     rng = np.random.default_rng(seed)
     n = int(sr * rt)
     t = np.arange(n, dtype=np.float32) / sr
@@ -214,6 +227,15 @@ def _room(x: np.ndarray, sr: int, wet: float = 0.17, rt: float = 0.78,
 
     ir_energy = float(np.sqrt(np.sum(ir ** 2))) or 1.0
     ir /= ir_energy
+    _ROOM_IR_CACHE[key] = ir
+    return ir
+
+
+def _room(x: np.ndarray, sr: int, wet: float = 0.17, rt: float = 0.78,
+          seed: int = 7) -> np.ndarray:
+    """音乐厅级立体声自然混响：真实立体声早期反射 + 高频温暖阻尼尾音，按有效 RMS 归一化。"""
+    ir = _get_room_ir(sr, rt, seed)
+    n = len(ir)
 
     out_len = len(x) + int(sr * 0.55)
     L = 1

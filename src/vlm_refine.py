@@ -77,7 +77,8 @@ def load_vlm_config() -> dict:
     cfg = dict(DEFAULT_VLM_CONFIG)
     if os.path.exists(VLM_CONFIG_PATH):
         try:
-            data = json.loads(open(VLM_CONFIG_PATH, encoding="utf-8").read())
+            with open(VLM_CONFIG_PATH, encoding="utf-8") as f:
+                data = json.load(f)
             if isinstance(data, dict):
                 cfg.update(data)
         except Exception:
@@ -229,7 +230,8 @@ def refine_bar_with_vlm(crop_png: str, meter: tuple[int, int], key: str = "C",
     if not endpoint or not model:
         raise RuntimeError("尚未配置 VLM 接口地址或模型名称。")
 
-    img_b64 = base64.b64encode(open(crop_png, "rb").read()).decode("ascii")
+    with open(crop_png, "rb") as f:
+        img_b64 = base64.b64encode(f.read()).decode("ascii")
     prompt = _vlm_prompt(meter, key, prev_tokens=prev_tokens, next_tokens=next_tokens)
 
     headers = {"Content-Type": "application/json"}
@@ -249,7 +251,8 @@ def refine_bar_with_vlm(crop_png: str, meter: tuple[int, int], key: str = "C",
             raise RuntimeError("请先在 VLM 设置中填写 Gemini API Key。")
         base = endpoint.rstrip("/")
         if ":generateContent" not in base:
-            url = f"{base}/models/{model}:generateContent?key={api_key}"
+            url = f"{base}/models/{model}:generateContent"
+        headers["x-goog-api-key"] = api_key
         body = {
             "contents": [{
                 "parts": [
@@ -298,7 +301,14 @@ def refine_bar_with_vlm(crop_png: str, meter: tuple[int, int], key: str = "C",
     else:
         choices = resp_data.get("choices") or []
         if choices:
-            raw_text = str(((choices[0].get("message") or {}).get("content")) or "")
+            content = (choices[0].get("message") or {}).get("content")
+            if isinstance(content, list):
+                raw_text = "".join(
+                    str(b.get("text") or "") if isinstance(b, dict) else str(b)
+                    for b in content
+                )
+            else:
+                raw_text = str(content or "")
 
     parsed = _extract_json_payload(raw_text)
     toks = str(parsed.get("tokens") or "").replace("|", " ").strip()

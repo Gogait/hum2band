@@ -29,7 +29,7 @@ MAX_SIDE = 4200
 
 # ---------------------------------------------------------------- 小节线 / 跳房子记号工具
 _BAR_TOKENS = ("|", "||", "|:", ":|", ":||:")
-_ENDING_TOK_RE = re.compile(r"^\[(\d+)\.\]$")
+_ENDING_TOK_RE = re.compile(r"^\[(\d+)\.\]?$")
 
 
 def _bar_flags(tok: str) -> tuple[bool, bool, bool]:
@@ -94,27 +94,27 @@ def _parse_pages(spec: str, total: int) -> list[int]:
 def cmd_pdf_pages(pdf: str, outdir: str, pages: str, count_only: bool, prefix: str) -> int:
     import fitz
 
-    doc = fitz.open(pdf)
-    total = doc.page_count
-    if count_only:
-        print(total)
-        return 0
-    if total == 0:
-        print("PDF 没有页面", file=sys.stderr)
-        return 2
+    with fitz.open(pdf) as doc:
+        total = doc.page_count
+        if count_only:
+            print(total)
+            return 0
+        if total == 0:
+            print("PDF 没有页面", file=sys.stderr)
+            return 2
 
-    os.makedirs(outdir or ".", exist_ok=True)
-    zoom = DPI / 72.0
-    for i in _parse_pages(pages, total):
-        page = doc[i]
-        rect = page.rect
-        z = zoom
-        if max(rect.width, rect.height) * z > MAX_SIDE:
-            z = MAX_SIDE / max(rect.width, rect.height)
-        pix = page.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
-        out_path = os.path.join(outdir, f"{prefix}_p{i + 1:02d}.png")
-        pix.save(out_path)
-        print(out_path)
+        os.makedirs(outdir or ".", exist_ok=True)
+        zoom = DPI / 72.0
+        for i in _parse_pages(pages, total):
+            page = doc[i]
+            rect = page.rect
+            z = zoom
+            if max(rect.width, rect.height) * z > MAX_SIDE:
+                z = MAX_SIDE / max(rect.width, rect.height)
+            pix = page.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
+            out_path = os.path.join(outdir, f"{prefix}_p{i + 1:02d}.png")
+            pix.save(out_path)
+            print(out_path)
     return 0
 
 
@@ -125,6 +125,8 @@ def _imread_unicode(path: str):
     import numpy as np
 
     data = np.fromfile(path, dtype=np.uint8)
+    if data.size == 0:
+        raise RuntimeError(f"无法读取空图片：{path}")
     img = cv2.imdecode(data, cv2.IMREAD_COLOR)
     if img is None:
         raise RuntimeError(f"无法读取图片：{path}")
@@ -140,7 +142,7 @@ def detect_score_type(path: str) -> dict:
     h, w = gray.shape
     scale = min(1.0, 1400.0 / max(w, 1))
     if scale < 1.0:
-        gray = cv2.resize(gray, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        gray = cv2.resize(gray, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
         h, w = gray.shape
 
     bw = cv2.adaptiveThreshold(
@@ -209,7 +211,7 @@ def _normalize_key(raw: str) -> str:
         return "C"
     if len(k) >= 2 and k[0] in ("#", "b"):
         return k[0] + k[1].upper() + k[2:].lower()
-    return k[0].upper() + k[1:]
+    return k[0].upper() + k[1:].lower()
 
 
 def _clean_bgr_for_music(img_bgr, top_skip_ratio: float = 0.08):
@@ -221,7 +223,7 @@ def _clean_bgr_for_music(img_bgr, top_skip_ratio: float = 0.08):
 
     if img_bgr is None or img_bgr.ndim != 3:
         return img_bgr
-    H, W = img_bgr.shape[:2]
+    H, _W = img_bgr.shape[:2]
     y_cut = max(0, int(H * top_skip_ratio))
     body = img_bgr[y_cut:, :]
     if body.size == 0:
@@ -290,7 +292,8 @@ def _estimate_page_skew(gray) -> float:
             rot = cv2.warpAffine(ink, M, (sw, sh), flags=cv2.INTER_NEAREST, borderValue=0)
         proj = rot.sum(axis=1).astype(np.float64)
         # 水平乐符行与减时线严格水平时，行投影方差与一阶差分平方和达到峰值
-        return float(np.var(proj)) + 0.5 * float(np.mean(np.diff(proj) ** 2))
+        diff_term = 0.5 * float(np.mean(np.diff(proj) ** 2)) if proj.size >= 2 else 0.0
+        return float(np.var(proj)) + diff_term
 
     best_deg = 0.0
     best_sc = _score_angle(0.0)
@@ -305,6 +308,8 @@ def _estimate_page_skew(gray) -> float:
     # 细搜 ±0.5°（步长 0.1°）
     center = best_deg
     for step_i in range(-5, 6):
+        if step_i == 0:
+            continue
         d = round(center + step_i * 0.1, 2)
         if abs(d) > 5.5:
             continue
@@ -399,6 +404,7 @@ def _classify_accidental_comp(gray, x0: int, y0: int, x1: int, y1: int,
       - ♮ (natural): 左竖干偏上 [0.00, <=0.86]，右竖干偏下 [>=0.10, 1.00]，呈对角反对称 (tl>tr 且 br>bl)，极纤细 (ar<=0.58)；
       - ♯ (sharp):   四角均有出头笔画 (或右上/左下斜杠突出)，双竖双横带中孔，OCR 常直接出 '#' / '♯' / '井'。
     """
+    import cv2
     import numpy as np
 
     m = (comp_mask > 0).astype(np.uint8)
@@ -797,7 +803,7 @@ def _extract_underlines(row_ink, y_top: int, y_bot: int, bar_h: float):
     import cv2
     import numpy as np
 
-    H, W = row_ink.shape
+    H, _W = row_ink.shape
     sy0 = max(0, y_top)
     sy1 = min(H, y_bot)
     mask = np.zeros_like(row_ink)
@@ -815,7 +821,10 @@ def _extract_underlines(row_ink, y_top: int, y_bot: int, bar_h: float):
         dh_d = int(st_sd[si_d, cv2.CC_STAT_HEIGHT])
         if (dw_d <= dot_max_d and dh_d <= dot_max_d
                 and dw_d / max(dh_d, 1) <= 1.65 and dh_d / max(dw_d, 1) <= 1.65):
-            strip_clean[lbl_sd == si_d] = 0
+            dx_d = int(st_sd[si_d, cv2.CC_STAT_LEFT])
+            dy_d = int(st_sd[si_d, cv2.CC_STAT_TOP])
+            roi_sc = strip_clean[dy_d:dy_d + dh_d, dx_d:dx_d + dw_d]
+            roi_sc[lbl_sd[dy_d:dy_d + dh_d, dx_d:dx_d + dw_d] == si_d] = 0
 
     # 轻微水平 3x1 桥接 1~2px 抗锯齿细断裂（防止低分辨率截图中的十六分第二减时线碎成假低音点 `,`），
     # 最终擦除掩码严格与去点后的 strip_clean 取交集，绝不误伤任何低八度圆点！
@@ -948,12 +957,12 @@ def _extract_underlines(row_ink, y_top: int, y_bot: int, bar_h: float):
 
 
 def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int, int]],
-                     rec_engine) -> list[str]:
+                     rec_engine) -> tuple[list[str], list[tuple[float, float, float]], list[float]]:
     """对单行简谱做完整 CV 精分割 + 孤立数字识别（准确处理粘连高音点、减时线、变拍号与歌词屏蔽）。"""
     import cv2
     import numpy as np
 
-    H, W = ink.shape
+    H, _W = ink.shape
     ry0, ry1 = row["y0"], row["y1"]
     bar_h = max(16.0, float(ry1 - ry0))
     y_mid = (ry0 + ry1) * 0.5
@@ -1073,7 +1082,6 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
             cx1, cy1 = cx0 + cw, cy0 + ch
             ccx, ccy = (cx0 + cx1) * 0.5, (cy0 + cy1) * 0.5
             abs_cy = ccy + win_y0
-            abs_y0 = cy0 + win_y0
             abs_y1 = cy1 + win_y0
             # 若明显在 barline 之内且不触及歌词，跳过
             if abs_y1 <= ry1 + 2:
@@ -1098,7 +1106,8 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
                 continue
             # 确认属于汉字（较高、或已落入歌词框内部）才擦除
             if abs_cy >= lb_top + max(4, (lb_bot - lb_top) * 0.14) or abs_y1 >= lb_mid or ch >= bar_h * 0.26:
-                work[lbl_bl == ci] = 0
+                roi_w = work[cy0:cy1, cx0:cx1]
+                roi_w[lbl_bl[cy0:cy1, cx0:cx1] == ci] = 0
 
     # 0) 用小节线中心拟合本行轻微倾斜角，若倾斜超过 0.15° 则对本行小图做水平纠偏（~0.2ms）
     #    纠偏后整行数字基线与减时线完全水平，左右两端绝不会出现高音点误判或漏数字
@@ -1108,7 +1117,7 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
     if len(row["bars"]) >= 2:
         bxs = np.array([(b[0] + b[2]) * 0.5 for b in row["bars"]], dtype=np.float64)
         bcys = np.array([(b[1] + b[3]) * 0.5 - win_y0 for b in row["bars"]], dtype=np.float64)
-        slope = float(np.polyfit(bxs, bcys, 1)[0])
+        slope = float(np.polyfit(bxs, bcys, 1)[0]) if float(np.ptp(bxs)) > 1.0 else 0.0
         slope = max(-0.06, min(0.06, slope))
         if abs(slope) > 0.0025:
             angle_deg = float(np.degrees(np.arctan(slope)))
@@ -1225,7 +1234,12 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
                     erase_rp.add(aid_)
                     erase_rp.add(bid_)
         for ri_c in erase_rp:
-            work[lbl_rp == ri_c] = 0
+            rx0 = int(st_rp[ri_c, cv2.CC_STAT_LEFT])
+            ry0_r = int(st_rp[ri_c, cv2.CC_STAT_TOP])
+            rw_r = int(st_rp[ri_c, cv2.CC_STAT_WIDTH])
+            rh_r = int(st_rp[ri_c, cv2.CC_STAT_HEIGHT])
+            roi_rp = work[ry0_r:ry0_r + rh_r, rx0:rx0 + rw_r]
+            roi_rp[lbl_rp[ry0_r:ry0_r + rh_r, rx0:rx0 + rw_r] == ri_c] = 0
 
     # 由几何特征生成本行每条小节线的记号（`|` / `||` / `|:` / `:|` / `:||:`）
     bar_tokens: list[tuple[float, str]] = [
@@ -1234,7 +1248,7 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
     ]
 
     # 2) 先粗定位数字基线 digit_y1
-    num0, lbl0, st0, _ = cv2.connectedComponentsWithStats(work, connectivity=8)
+    num0, _lbl0, st0, _ = cv2.connectedComponentsWithStats(work, connectivity=8)
     rough_y1s = []
     rough_y0s = []
     rough_hs = []
@@ -1272,7 +1286,7 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
         if parea >= 3:
             pre_comps.append((px0, py0, px0 + pw, py0 + ph, pw, ph, parea, i))
 
-    def _read_meter_box_pre(mx0: int, my0: int, mx1: int, my1: int) -> tuple[int, int] | None:
+    def _read_meter_box(mx0: int, my0: int, mx1: int, my1: int) -> tuple[int, int] | None:
         mid_y = (my0 + my1) // 2
         if mid_y <= my0 + 2 or my1 <= mid_y + 2 or mx1 <= mx0 + 2:
             return None
@@ -1284,6 +1298,7 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
         d_bot, _ = _classify_digit_crop(win_gray, work, mx0, mid_y, mx1, my1, bot_m, rec_engine)
         if d_top in ("2", "3", "4", "6") and d_bot in ("4", "8"):
             return (int(d_top), int(d_bot))
+        # 分母常为 4，若分子清晰但分母微糊则按 4 兜底
         if d_top in ("2", "3", "4") and (d_bot is None or d_bot in ("1", "4")):
             return (int(d_top), 4)
         return None
@@ -1300,7 +1315,7 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
         # 情况 i：分子+分数线+分母粘连成通高单块
         if (ah >= norm_dh * 1.32 and aw <= norm_dh * 1.45
                 and ay0 <= digit_y0_est - 2 and ay1 >= digit_y1_est + 2):
-            mv = _read_meter_box_pre(ax0, ay0, ax1, ay1)
+            mv = _read_meter_box(ax0, ay0, ax1, ay1)
             if mv:
                 meter_events.append((acx, mv))
                 work[max(0, ay0 - 2):min(wh, ay1 + 3), max(0, ax0 - 3):min(ww, ax1 + 3)] = 0
@@ -1325,7 +1340,7 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
                         and top[1] <= digit_y0_est + 2 and bot[3] >= digit_y1_est + 2):
                     gx0, gy0 = min(top[0], bot[0]), top[1]
                     gx1, gy1 = max(top[2], bot[2]), bot[3]
-                    mv = _read_meter_box_pre(gx0, gy0, gx1, gy1)
+                    mv = _read_meter_box(gx0, gy0, gx1, gy1)
                     if mv:
                         meter_events.append(((gx0 + gx1) * 0.5, mv))
                     work[max(0, gy0 - 2):min(wh, gy1 + 3), max(0, gx0 - 3):min(ww, gx1 + 3)] = 0
@@ -1369,7 +1384,7 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
             # 必须用「最长水平细线连续列数」与拱形连音弧/延长号弧线严格区分（长弧线的顶边必然连续起伏）
             is_volta = False
             if sw >= bar_h * 1.45 and sy <= digit_y0_est - bar_h * 0.25:
-                sub_v = (lbl_all[sy:sy + sh, sx:sx + sw] == i)
+                sub_v = sub_a
                 cols_v = np.where(sub_v.any(axis=0))[0]
                 if cols_v.size >= 8:
                     tops_v = np.array([int(np.where(sub_v[:, c])[0].min()) for c in cols_v])
@@ -1387,22 +1402,30 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
             if is_volta and (sx, sx + sw, sy, sy + sh) not in volta_brackets:
                 volta_brackets.append((sx, sx + sw, sy, sy + sh))
             slurs.append((sx, sx + sw, sy, sy + sh, is_arch and not is_volta))
-            work[lbl_all == i] = 0
+            roi_sl = work[sy:sy + sh, sx:sx + sw]
+            roi_sl[sub_a] = 0
 
-    # 若跨小节连音弧触碰小节线顶端而被切成左右两半，自动跨小节线重新拼合为完整拱弧！
+    # 若跨小节连音弧触碰小节线顶端而被切成左右两半，自动跨小节线重新拼合为完整拱弧（严格跳过跳房子框！）
     if len(slurs) >= 2 and bar_xs:
+        volta_set = set(volta_brackets)
         slurs.sort(key=lambda s: s[0])
         merged_slurs: list[tuple[int, int, int, int, bool]] = []
         used_s: set[int] = set()
         for si in range(len(slurs)):
             if si in used_s:
                 continue
-            sx0, sx1, sy0, sy1, ia = slurs[si]
+            sx0, sx1, sy0, sy1, _ia = slurs[si]
+            if (sx0, sx1, sy0, sy1) in volta_set:
+                merged_slurs.append(slurs[si])
+                used_s.add(si)
+                continue
             merged_one = False
             for sj in range(si + 1, len(slurs)):
                 if sj in used_s:
                     continue
-                tx0, tx1, ty0, ty1, ja = slurs[sj]
+                tx0, tx1, ty0, ty1, _ja = slurs[sj]
+                if (tx0, tx1, ty0, ty1) in volta_set:
+                    continue
                 if 0 <= tx0 - sx1 <= max(10, int(bar_h * 0.35)) and abs(sy0 - ty0) <= max(6, int(bar_h * 0.25)):
                     if any(sx1 - 6 <= bx <= tx0 + 6 for bx in bar_xs):
                         merged_slurs.append((sx0, tx1, min(sy0, ty0), max(sy1, ty1), True))
@@ -1442,7 +1465,6 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
 
     digit_y0_ref = float(digit_y0_est)
     digit_y1_ref = float(digit_y1_est)
-    digit_mid_ref = (digit_y0_ref + digit_y1_ref) * 0.5
 
     _poly_y0 = None
     _poly_y1 = None
@@ -1468,16 +1490,13 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
                 return v
         return digit_y1_ref
 
-    def _mid_at(x: float) -> float:
-        return 0.5 * (_y0_at(x) + _y1_at(x))
-
     # 5) 二次兜底检测残余分数拍号（不覆盖 2.5 步已识别出的 meter_events）
     skip_ids: set[int] = set()
 
     # 5-pre) 剥离跳房子框 `1.` / `2.` 左上角编号数字及其右侧句点，防句点落入主音符上方被误认成假高音点 `'`！
     #        同时识别编号数字并生成 `[1.` / `[2.` 跳房子记号事件（房子从其左端所在小节线之后开始）
     ending_events: list[tuple[float, str]] = []
-    for vx0, vx1, vy0, vy1 in volta_brackets:
+    for vx0, vx1, vy0, _vy1 in volta_brackets:
         # 跳房子编号 `1.` / `2.` 紧贴框左端下方，显著高于主音符顶边
         corner_comps = [
             c for c in core_comps
@@ -1505,23 +1524,6 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
                 if left_groups:
                     ex = float(left_groups[-1]["x1"]) + 0.5
                 ending_events.append((ex, f"[{ldg}."))
-
-    def _read_meter_box(mx0: int, my0: int, mx1: int, my1: int) -> tuple[int, int] | None:
-        mid_y = (my0 + my1) // 2
-        if mid_y <= my0 + 2 or my1 <= mid_y + 2 or mx1 <= mx0 + 2:
-            return None
-        top_m = work[my0:mid_y, mx0:mx1]
-        bot_m = work[mid_y:my1, mx0:mx1]
-        if int(top_m.sum()) < 255 * 4 or int(bot_m.sum()) < 255 * 4:
-            return None
-        d_top, _ = _classify_digit_crop(win_gray, work, mx0, my0, mx1, mid_y, top_m, rec_engine)
-        d_bot, _ = _classify_digit_crop(win_gray, work, mx0, mid_y, mx1, my1, bot_m, rec_engine)
-        if d_top in ("2", "3", "4", "6") and d_bot in ("4", "8"):
-            return (int(d_top), int(d_bot))
-        # 分母常为 4，若分子清晰但分母微糊则按 4 兜底
-        if d_top in ("2", "3", "4") and (d_bot is None or d_bot in ("1", "4")):
-            return (int(d_top), 4)
-        return None
 
     def _swallow_meter_zone(zx0: int, zx1: int, zy0: int, zy1: int) -> None:
         for oc in core_comps:
@@ -1621,7 +1623,7 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
     # 识别「正上方有小倚音数字」的细短横线簇，连同上方小倚音数字及附带小点一并屏蔽
     grace_events: list[tuple[float, str]] = []  # (x_sort, "{3 5}")
     for hb in small_hbars:
-        hx0, hy0, hx1, hy1, hw, hh, _ha, hcid = hb
+        hx0, hy0, hx1, hy1, hw, _hh, _ha, hcid = hb
         if hcid in skip_ids:
             continue
         above_grace = []
@@ -2031,7 +2033,7 @@ def _parse_music_row(gray, ink, row: dict, lyric_boxes: list[tuple[int, int, int
         })
 
     # 7b) 附点 `·` 唯一归属给紧邻左侧音符（严防跨音符错配，并标记已用防误作低音点）
-    for px0, py0, px1, py1, pcid in dot_items:
+    for px0, py0, px1, _py1, pcid in dot_items:
         best_i = -1
         best_gap = max(12.0, norm_dh * 0.85)
         for idx_d, pd in enumerate(parsed_digits):
@@ -2341,20 +2343,30 @@ def _align_row_lyrics(tokens: list[str], non_rest_xs: list[float],
         return []
 
     # 1) 提取本行所有小节中会生成独立 Note 对象的非休止音符 X 坐标（跳过同音连音 `~` 后续音！）
+    #    严格与 jianpu.parse() 保持一致：行首 `|:` / `||` 等前置小节线不创建空小节，避免整行歌词右移 1 小节！
     bars_xs: list[list[float]] = [[]]
     pending_tie = False
+    bar_has_content = False
     xi = 0
     for tk in tokens:
         if tk in _BAR_TOKENS:
-            bars_xs.append([])
+            if bar_has_content:
+                bars_xs.append([])
+                bar_has_content = False
             continue
         if tk == "~":
             pending_tie = True
             continue
-        if tk.startswith("[") or tk.startswith("{") or set(tk) == {"-"}:
+        if tk.startswith("[") or tk.startswith("{"):
+            continue
+        if set(tk) == {"-"} or tk == "-)":
+            bar_has_content = True
+            pending_tie = False
             continue
         has_trail_tie = tk.endswith("~")
-        clean_tk = tk.lstrip("(").rstrip(")~^!>")
+        _pa, clean_tk, _sa = _split_affix(tk)
+        if any(c in "01234567" for c in clean_tk):
+            bar_has_content = True
         is_pitched = any(c in "1234567" for c in clean_tk)
         if is_pitched:
             tx = non_rest_xs[xi] if xi < len(non_rest_xs) else None
@@ -2364,7 +2376,7 @@ def _align_row_lyrics(tokens: list[str], non_rest_xs: list[float],
             pending_tie = has_trail_tie
         else:
             pending_tie = False
-    if len(bars_xs) > 1 and not bars_xs[-1]:
+    if len(bars_xs) > 1 and not bar_has_content and not bars_xs[-1]:
         bars_xs.pop()
 
     flat_slots: list[tuple[int, int, float]] = []  # (bar_i, note_i, x)
@@ -2566,6 +2578,8 @@ def _normalize_row_rhythm(tokens: list[str], ul_scores: list,
         # 1) 多 0.25 拍：前附点八分后接八分 (`1'_. 2'_` → `1'_. 2'__`)，或墨迹最厚的单八分补为十六分
         if abs(diff - 0.25) < 1e-4:
             for i in range(len(bar) - 1):
+                if tr_flags[i] or tr_flags[i + 1]:
+                    continue
                 _pa, ca, _sa = _split_affix(bar[i])
                 pb, cb, sb = _split_affix(bar[i + 1])
                 if ca.endswith("_.") and cb.endswith("_") and not cb.endswith("__"):
@@ -2574,7 +2588,7 @@ def _normalize_row_rhythm(tokens: list[str], ul_scores: list,
                     break
             if abs(diff - 0.25) < 1e-4:
                 cands_8 = [(scs[i][0], i) for i in range(len(bar))
-                           if _ul_cnt(_split_affix(bar[i])[1]) == 1 and "." not in _split_affix(bar[i])[1]]
+                           if not tr_flags[i] and _ul_cnt(_split_affix(bar[i])[1]) == 1 and "." not in _split_affix(bar[i])[1]]
                 if cands_8:
                     cands_8.sort(key=lambda x: -x[0])
                     ti = cands_8[0][1]
@@ -2589,11 +2603,11 @@ def _normalize_row_rhythm(tokens: list[str], ul_scores: list,
             i = 0
             while i < len(bar):
                 _p, c_i, _s = _split_affix(bar[i])
-                if c_i.endswith("__") and not c_i.endswith("___") and "." not in c_i:
+                if not tr_flags[i] and c_i.endswith("__") and not c_i.endswith("___") and "." not in c_i:
                     j = i
                     while j + 1 < len(bar):
                         _pj, c_j, _sj = _split_affix(bar[j + 1])
-                        if c_j.endswith("__") and not c_j.endswith("___") and "." not in c_j:
+                        if not tr_flags[j + 1] and c_j.endswith("__") and not c_j.endswith("___") and "." not in c_j:
                             j += 1
                         else:
                             break
@@ -2614,8 +2628,10 @@ def _normalize_row_rhythm(tokens: list[str], ul_scores: list,
         # 1c) 少 0.375 拍：附点十六分 `1'__.` → 附点八分 `1'_.`
         elif abs(diff + 0.375) < 1e-4:
             for i in range(len(bar)):
+                if tr_flags[i]:
+                    continue
                 pa, ca, sa = _split_affix(bar[i])
-                if ca.endswith("__."):
+                if ca.endswith("__.") and not ca.endswith("___."):
                     bar[i] = pa + ca[:-3] + "_." + sa
                     diff = 0.0
                     break
@@ -2627,9 +2643,12 @@ def _normalize_row_rhythm(tokens: list[str], ul_scores: list,
         elif abs(diff + 0.50) < 1e-4:
             fixed = False
             for i in range(len(bar) - 1):
+                if tr_flags[i] or tr_flags[i + 1]:
+                    continue
                 pa, ca, sa = _split_affix(bar[i])
                 pb, cb, sb = _split_affix(bar[i + 1])
-                if ca.endswith("__") and cb.endswith("__"):
+                if (ca.endswith("__") and not ca.endswith("___")
+                        and cb.endswith("__") and not cb.endswith("___")):
                     bar[i] = pa + ca[:-1] + sa
                     bar[i + 1] = pb + cb[:-1] + sb
                     diff = 0.0
@@ -2639,6 +2658,8 @@ def _normalize_row_rhythm(tokens: list[str], ul_scores: list,
                 # 优先检查被邻音横线轻微串边的单个八分音符
                 edge_8 = []
                 for i in range(len(bar)):
+                    if tr_flags[i]:
+                        continue
                     _pa, ca, _sa = _split_affix(bar[i])
                     if ca.endswith("_") and not ca.endswith("__") and "." not in ca:
                         edge_8.append((scs[i][1], scs[i][0], i))
@@ -2653,13 +2674,24 @@ def _normalize_row_rhythm(tokens: list[str], ul_scores: list,
             if not fixed:
                 # 检查单个附点四分音符（可能是短延音线 `-` 被误认成附点 `.`，如 `6,.` → `6, -`）
                 dot_q = [i for i in range(len(bar))
-                         if _split_affix(bar[i])[1].endswith(".") and "_" not in _split_affix(bar[i])[1]]
+                         if not tr_flags[i] and _is_plain_note(_split_affix(bar[i])[1])
+                         and _split_affix(bar[i])[1].endswith(".") and "_" not in _split_affix(bar[i])[1]]
                 if len(dot_q) == 1:
                     ti = dot_q[0]
                     pa, ca, sa = _split_affix(bar[ti])
-                    bar[ti] = pa + ca[:-1] + sa
-                    bar.insert(ti + 1, "-")
-                    scs.insert(ti + 1, (0.0, 1.0, 1.0))
+                    if "~" in sa:
+                        bar[ti] = pa + ca[:-1] + sa.replace("~", "")
+                        bar.insert(ti + 1, "-")
+                        bar.insert(ti + 2, "~")
+                        scs.insert(ti + 1, (0.0, 1.0, 1.0))
+                        scs.insert(ti + 2, (0.0, 1.0, 1.0))
+                        tr_flags.insert(ti + 1, False)
+                        tr_flags.insert(ti + 2, False)
+                    else:
+                        bar[ti] = pa + ca[:-1] + sa
+                        bar.insert(ti + 1, "-")
+                        scs.insert(ti + 1, (0.0, 1.0, 1.0))
+                        tr_flags.insert(ti + 1, False)
                     diff = 0.0
 
         # 3) 多 0.50 拍：
@@ -2669,6 +2701,8 @@ def _normalize_row_rhythm(tokens: list[str], ul_scores: list,
             cands: list[tuple[float, int]] = []
             if len(bar) >= 5:
                 for i in range(len(bar) - 1):
+                    if tr_flags[i] or tr_flags[i + 1]:
+                        continue
                     _pa, ca, _sa = _split_affix(bar[i])
                     _pb, cb, _sb = _split_affix(bar[i + 1])
                     if (ca.endswith("_") and not ca.endswith("__")
@@ -2685,6 +2719,8 @@ def _normalize_row_rhythm(tokens: list[str], ul_scores: list,
             else:
                 q_cands = []
                 for i in range(len(bar)):
+                    if tr_flags[i]:
+                        continue
                     _pa, ca, _sa = _split_affix(bar[i])
                     if _is_plain_note(ca) and _ul_cnt(ca) == 0 and "." not in ca and scs[i][0] >= 1.0:
                         q_cands.append((scs[i][0], i))
@@ -2700,6 +2736,8 @@ def _normalize_row_rhythm(tokens: list[str], ul_scores: list,
         elif abs(diff - 1.0) < 1e-4 and had_barline:
             q_pairs = []
             for i in range(len(bar) - 1):
+                if tr_flags[i] or tr_flags[i + 1]:
+                    continue
                 _pa, ca, _sa = _split_affix(bar[i])
                 _pb, cb, _sb = _split_affix(bar[i + 1])
                 if (_is_plain_note(ca) and _ul_cnt(ca) == 0 and "." not in ca
@@ -2720,9 +2758,14 @@ def _normalize_row_rhythm(tokens: list[str], ul_scores: list,
                 bar.append("-")
                 scs.append((0.0, 1.0, 1.0))
                 diff = 0.0
+            elif bar[-1] == "-)":
+                bar[-1] = "-"
+                bar.append("-)")
+                scs.append((0.0, 1.0, 1.0))
+                diff = 0.0
             else:
                 pa, ca, sa = _split_affix(bar[-1])
-                if ca and ca[0] in "1234567#b" and "_" not in ca and "." not in ca:
+                if ca and ca[0] in "1234567#b=" and "_" not in ca and "." not in ca:
                     if "~" in sa:
                         sa_clean = sa.replace("~", "")
                         bar[-1] = pa + ca + sa_clean
@@ -2875,13 +2918,17 @@ def ocr_jianpu_pages(paths: list[str], fallback_title: str = "识别简谱") -> 
     import cv2
     from rapidocr import RapidOCR
 
+    if not paths:
+        raise RuntimeError("未提供任何简谱图片路径。")
+
     det_ocr = RapidOCR()
-    rec_ocr = RapidOCR(params={"Global.use_det": False, "Global.use_cls": False, "Global.use_rec": True})
+    rec_ocr = lambda bgr: det_ocr(bgr, use_det=False, use_cls=False, use_rec=True)
 
     title = fallback_title
     key = "C"
     meter = (4, 4)
     tempo = 96
+    cur_bar_len: float | None = None
     all_rows_tokens: list[tuple[list[str], list[str]]] = []
     all_rows_out_tie: list[bool] = []
     bar_bboxes: list[dict] = []
@@ -2890,17 +2937,22 @@ def ocr_jianpu_pages(paths: list[str], fallback_title: str = "识别简谱") -> 
     for page_idx, path in enumerate(paths):
         img_raw = _imread_unicode(path)
         # 整页自动水平纠偏（~15ms）：彻底消除拍照/扫描 0.2°~5° 倾斜引发的小节线丢失、减时线断裂与高低音点漂移！
-        img, _gray_raw, _skew_deg = _deskew_image(img_raw)
+        img, gray_deskew, _skew_deg = _deskew_image(img_raw)
         # 清除正文中的红/蓝/绿彩色批注（如红字和弦级数、红花括号），避免转为灰度后污染高八度点与音符
-        img = _clean_bgr_for_music(img, top_skip_ratio=(0.08 if page_idx == 0 else 0.0))
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        cleaned_img = _clean_bgr_for_music(img, top_skip_ratio=(0.08 if page_idx == 0 else 0.0))
+        gray = gray_deskew if cleaned_img is img else cv2.cvtColor(cleaned_img, cv2.COLOR_BGR2GRAY)
+        img = cleaned_img
         H, W = gray.shape
         ink = _make_ink(gray)
+        # 预计算整页纠偏逆矩阵（符号必须为 -_skew_deg，才能精确映射回原图坐标）
+        M_inv = cv2.getRotationMatrix2D((W * 0.5, H * 0.5), -_skew_deg, 1.0) if abs(_skew_deg) >= 0.15 else None
 
-        # 预扫乐符行顶边：用于识别“无页眉续页”（如第 2 页顶部直接是乐符行），
-        # 严禁把第 1 行乐符下方的歌词误当页眉曲名，防止吃掉页面顶部 1~2 行小节！
-        pre_rows = _find_music_rows(ink, 0, [])
-        first_music_y0 = int(pre_rows[0]["y0"]) if pre_rows else int(H * 0.25)
+        # 仅第 1 页需要预扫乐符行顶边（防止把第 1 行乐符下方的歌词误当页眉曲名）
+        if page_idx == 0:
+            pre_rows = _find_music_rows(ink, 0, [])
+            first_music_y0 = int(pre_rows[0]["y0"]) if pre_rows else int(H * 0.25)
+        else:
+            first_music_y0 = int(H * 0.25)
 
         # 全页 OCR：只用来提页眉元信息与定位中文歌词行
         res = det_ocr(img)
@@ -2986,14 +3038,19 @@ def ocr_jianpu_pages(paths: list[str], fallback_title: str = "识别简谱") -> 
             warnings.append(f"第 {page_idx + 1} 页未定位到乐符行")
             continue
 
-        cur_bar_len = meter[0] * 4.0 / max(meter[1], 1)
+        if cur_bar_len is None:
+            cur_bar_len = meter[0] * 4.0 / max(meter[1], 1)
         for r_idx, r in enumerate(music_rows):
             toks, ul_scores, tok_xs = _parse_music_row(gray, ink, r, lyric_boxes, rec_ocr)
             toks, cur_bar_len = _normalize_row_rhythm(
                 toks, ul_scores, cur_bar_len, default_meter=meter,
                 is_first_row_of_song=(page_idx == 0 and r_idx == 0),
             )
-            note_cnt = sum(1 for t in toks if not t.startswith("[M:") and any(ch in "01234567" for ch in t))
+            note_cnt = sum(
+                1 for t in toks
+                if not t.startswith("[") and not t.startswith("{")
+                and any(ch in "01234567" for ch in _split_affix(t)[1])
+            )
             if note_cnt >= 2:
                 next_y0 = music_rows[r_idx + 1]["y0"] if r_idx + 1 < len(music_rows) else int(H * 0.96)
                 row_lyrs = [
@@ -3018,9 +3075,8 @@ def ocr_jianpu_pages(paths: list[str], fallback_title: str = "识别简谱") -> 
                 bar_xs_sorted = sorted(float(b[0]) for b in (r.get("bars") or []))
 
                 def _unskew_box(x0_d: int, y0_d: int, x1_d: int, y1_d: int) -> tuple[int, int, int, int]:
-                    if abs(_skew_deg) < 0.15:
+                    if M_inv is None:
                         return x0_d, y0_d, x1_d, y1_d
-                    M_inv = cv2.getRotationMatrix2D((W * 0.5, H * 0.5), _skew_deg, 1.0)
                     pts = [(x0_d, y0_d), (x1_d, y0_d), (x0_d, y1_d), (x1_d, y1_d)]
                     ox = [M_inv[0, 0] * px + M_inv[0, 1] * py + M_inv[0, 2] for px, py in pts]
                     oy = [M_inv[1, 0] * px + M_inv[1, 1] * py + M_inv[1, 2] for px, py in pts]
@@ -3031,24 +3087,33 @@ def ocr_jianpu_pages(paths: list[str], fallback_title: str = "识别简谱") -> 
                         min(H, int(round(max(oy)))),
                     )
 
-                def _emit_bar_box(cur_xs_b: list[float], left_lim: float, right_lim: float | None) -> float:
-                    if not cur_xs_b:
-                        return right_lim if right_lim is not None else left_lim
-                    mn_x = min(cur_xs_b)
-                    mx_x = max(cur_xs_b)
-                    # 找紧贴本小节左侧/右侧的真实竖直小节线，绝不越线侵入邻小节！
-                    left_bars = [bx for bx in bar_xs_sorted if bx < mn_x - 2]
-                    right_bars = [bx for bx in bar_xs_sorted if bx > mx_x + 2]
-                    if left_bars:
-                        bx0_f = max(left_lim, left_bars[-1] + 2.0)
+                def _emit_bar_box(cur_xs_b: list[float], left_lim: float) -> float:
+                    if cur_xs_b:
+                        mn_x = min(cur_xs_b)
+                        mx_x = max(cur_xs_b)
+                        # 找紧贴本小节左侧/右侧的真实竖直小节线，绝不越线侵入邻小节！
+                        left_bars = [bx for bx in bar_xs_sorted if bx < mn_x - 2]
+                        right_bars = [bx for bx in bar_xs_sorted if bx > mx_x + 2]
+                        if left_bars:
+                            bx0_f = max(left_lim, left_bars[-1] + 2.0)
+                        else:
+                            bx0_f = max(0.0, min(left_lim, mn_x - row_h * 0.75))
+                        if right_bars:
+                            bx1_f = right_bars[0] - 2.0
+                            next_left = right_bars[0] + 2.0
+                        else:
+                            bx1_f = min(float(W), mx_x + row_h * 0.90)
+                            next_left = bx1_f
                     else:
-                        bx0_f = max(0.0, min(left_lim, mn_x - row_h * 0.75))
-                    if right_bars:
-                        bx1_f = right_bars[0] - 2.0
-                        next_left = right_bars[0] + 2.0
-                    else:
-                        bx1_f = min(float(W), mx_x + row_h * 0.90)
-                        next_left = bx1_f
+                        # 全休止小节（如 `0 0 0 0 |`）：沿用小节线边界，防止后续所有 bar_bboxes 索引错位
+                        bx0_f = max(0.0, left_lim)
+                        right_bars = [bx for bx in bar_xs_sorted if bx > bx0_f + 8.0]
+                        if right_bars:
+                            bx1_f = right_bars[0] - 2.0
+                            next_left = right_bars[0] + 2.0
+                        else:
+                            bx1_f = min(float(W), bx0_f + max(40.0, row_h * 3.0))
+                            next_left = bx1_f
                     ux0, uy0, ux1, uy1 = _unskew_box(
                         max(0, int(bx0_f)), by_top,
                         min(W, max(int(bx0_f) + 16, int(bx1_f))), max(by_top + 16, by_bot),
@@ -3067,30 +3132,35 @@ def ocr_jianpu_pages(paths: list[str], fallback_title: str = "识别简谱") -> 
                 for tk_s in toks:
                     if tk_s in _BAR_TOKENS:
                         if cur_has_note:
-                            seg_left = _emit_bar_box(cur_xs, seg_left, None)
+                            seg_left = _emit_bar_box(cur_xs, seg_left)
                         cur_xs = []
                         cur_has_note = False
                     elif tk_s.startswith("[") or tk_s.startswith("{") or tk_s in ("-", "~"):
                         continue
                     else:
-                        core_d = "".join(c for c in tk_s if c in "01234567")
+                        _pa_s, core_s, _sa_s = _split_affix(tk_s)
+                        core_d = "".join(c for c in core_s if c in "01234567")
                         if core_d:
                             cur_has_note = True
                             if core_d != "0" and nr_idx < len(tok_xs):
                                 cur_xs.append(float(tok_xs[nr_idx]))
                                 nr_idx += 1
-                if cur_has_note and cur_xs:
-                    _emit_bar_box(cur_xs, seg_left, None)
+                if cur_has_note:
+                    _emit_bar_box(cur_xs, seg_left)
 
     if not all_rows_tokens:
         raise RuntimeError("未能从图片中识别出简谱音符。若这是五线谱，请改选『五线谱』模式。")
 
+    # 统一结算小节内临时升降记号与显式还原记号 `=`（♮），确保跨行同音延音比较一致
+    resolved_rows = _resolve_bar_accidentals([rt for rt, _wl in all_rows_tokens])
+    all_rows_tokens = [(rt, wl) for rt, (_old, wl) in zip(resolved_rows, all_rows_tokens)]
+
     # 补全跨行延音线 `~`（行尾存在向右延伸的开放延音弧，且下一行首音与本行末音完全同音高时接续 `~`）
     def _tok_pitch_sig(tok: str) -> str:
         _pa, body, _sa = _split_affix(tok)
-        if not body or body in ("-", "~") or body.startswith("[M:"):
+        if not body or body in ("-", "~") or body.startswith("[") or body.startswith("{"):
             return ""
-        sig = "".join(c for c in body if c in "#b=01234567',")
+        sig = "".join(c for c in body if c in "#b01234567',")
         return "" if (not sig or sig.startswith("0")) else sig
 
     for ri in range(len(all_rows_tokens) - 1):
@@ -3114,17 +3184,13 @@ def ocr_jianpu_pages(paths: list[str], fallback_title: str = "识别简谱") -> 
                 break
         if last_idx >= 0 and last_sig and last_sig == first_sig:
             ins_k = last_idx
-            while ins_k + 1 < len(rt_cur) and rt_cur[ins_k + 1] == "-":
+            while ins_k + 1 < len(rt_cur) and rt_cur[ins_k + 1] in ("-", "-)"):
                 ins_k += 1
             if not rt_cur[ins_k].endswith("~") and (ins_k + 1 >= len(rt_cur) or rt_cur[ins_k + 1] != "~"):
-                if rt_cur[ins_k] == "-":
+                if rt_cur[ins_k] in ("-", "-)"):
                     rt_cur.insert(ins_k + 1, "~")
                 else:
                     rt_cur[ins_k] = rt_cur[ins_k] + "~"
-
-    # 统一结算小节内临时升降记号与显式还原记号 `=`（♮）
-    resolved_rows = _resolve_bar_accidentals([rt for rt, _wl in all_rows_tokens])
-    all_rows_tokens = [(rt, wl) for rt, (_old, wl) in zip(resolved_rows, all_rows_tokens)]
 
     # 跨行合并同一条小节线：上一行末尾的小节线与下一行开头的小节线实为同一处
     # （如行尾 `:|` 紧接下一行行首 `|:` 必须合并成 `:||:`，否则后一个记号会覆盖前一个）
@@ -3173,6 +3239,7 @@ def ocr_bar_crop(path: str, meter: tuple[int, int] = (4, 4)) -> dict:
 
     img_raw = _imread_unicode(path)
     img, _g0, _deg = _deskew_image(img_raw)
+    img = _clean_bgr_for_music(img, top_skip_ratio=0.0)
     H0, W0 = img.shape[:2]
     # 小图自动 2x 放大并用白边留白，显著提高减时线/高音点/低音点/孤立数字辨识率
     scale = 2.0 if min(H0, W0) < 220 else (1.5 if min(H0, W0) < 360 else 1.0)
@@ -3186,7 +3253,7 @@ def ocr_bar_crop(path: str, meter: tuple[int, int] = (4, 4)) -> dict:
     ink = _make_ink(gray)
 
     det_ocr = RapidOCR()
-    rec_ocr = RapidOCR(params={"Global.use_det": False, "Global.use_cls": False, "Global.use_rec": True})
+    rec_ocr = lambda bgr: det_ocr(bgr, use_det=False, use_cls=False, use_rec=True)
 
     res = det_ocr(img)
     boxes = getattr(res, "boxes", None)
@@ -3256,7 +3323,6 @@ def ocr_bar_crop(path: str, meter: tuple[int, int] = (4, 4)) -> dict:
                     continue
             bar_cands.append((bx, by, by + bh, bw, bh))
     if bar_cands:
-        bar_cands.sort(key=lambda b: b[1])
         ry0 = min(b[1] for b in bar_cands)
         ry1 = max(b[2] for b in bar_cands)
         for bx, _by0, _by1, bw, _bh in bar_cands:
@@ -3307,7 +3373,7 @@ def ocr_bar_crop(path: str, meter: tuple[int, int] = (4, 4)) -> dict:
                     sc_b -= 80.0
                 # 与 RapidOCR 检测到的纯数字框重叠，极大加分
                 ov_dig = sum(
-                    1 for dx0, dy0, dx1, dy1 in digit_ocr_boxes
+                    1 for _dx0, dy0, _dx1, dy1 in digit_ocr_boxes
                     if min(b_bot, dy1) - max(b_top, dy0) > max(6, b_mh * 0.35)
                 )
                 sc_b += ov_dig * 25.0
@@ -3353,12 +3419,17 @@ def ocr_bar_crop(path: str, meter: tuple[int, int] = (4, 4)) -> dict:
     r = music_rows[0]
     toks, ul_scores, tok_xs = _parse_music_row(gray, ink, r, lyric_boxes, rec_ocr)
     bl = meter[0] * 4.0 / max(meter[1], 1)
-    # 单节裁图显式补尾 `|` 让 _normalize_row_rhythm 启用完整闭合节拍校验
+    # 单节裁图显式补尾 `|` 让 _normalize_row_rhythm 启用完整闭合节拍校验，且不自动改写拍号
     toks_w_bar = list(toks) + (["|"] if (toks and toks[-1] not in _BAR_TOKENS) else [])
     ul_w_bar = list(ul_scores) + ([(0.0, 1.0, 1.0)] if len(toks_w_bar) > len(ul_scores) else [])
-    toks, _ = _normalize_row_rhythm(toks_w_bar, ul_w_bar, bl, default_meter=meter)
+    toks, _ = _normalize_row_rhythm(toks_w_bar, ul_w_bar, bl, default_meter=meter, is_first_row_of_song=True)
     toks = _resolve_bar_accidentals([toks])[0]
-    clean_toks = [t for t in toks if t not in _BAR_TOKENS and not t.startswith("[1.") and not t.startswith("[2.") and not t.startswith("[3.")]
+    clean_toks = [
+        t for t in toks
+        if t not in _BAR_TOKENS
+        and not t.startswith("[M:")
+        and not _ENDING_TOK_RE.match(t)
+    ]
     row_lyrs = [it for it in lyric_items if (it[1] + it[3]) * 0.5 >= r["y1"] - 6]
     w_lines = _align_row_lyrics(toks, tok_xs, row_lyrs, max(16.0, float(r["y1"] - r["y0"])))
     lyr_clean = []
@@ -3419,12 +3490,15 @@ def extract_header_fast(path: str, fallback_title: str = "") -> dict:
             if 40 <= tv <= 220:
                 tempo = tv
         cx = (x0 + x1) * 0.5
-        bh = y1 - y0
+        bh = float(y1 - y0)
         if (cjk >= 2 and abs(cx - W * 0.5) < W * 0.32 and y0 < H * 0.16
-                and bh > best_title_h
                 and not _CREDIT_HDR_RE.search(s)):
-            best_title_h = bh
-            title = s
+            s_ns = re.sub(r"\s+", "", s)
+            is_sub = bool(re.search(r"电影|主题曲|插曲|片尾曲|^[（(【《]", s_ns))
+            t_sc = bh * (0.45 if is_sub else 1.0)
+            if t_sc > best_title_h:
+                best_title_h = t_sc
+                title = s_ns if len(s_ns) <= 12 else s
 
     return {"title": title, "key": key, "meter": meter, "tempo": tempo}
 

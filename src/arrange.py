@@ -188,7 +188,10 @@ def extract_piano_score_notes(song: Song, score: jianpu.Score) -> list[jianpu.No
             groups.append((rel_raw, st, e.dur, [e.pitch]))
 
     out: list[jianpu.Note] = []
+    max_end = spans[-1][1] if spans else 4.0
     for i, (_raw_s, st, dur, ps) in enumerate(groups):
+        if st >= max_end - 1e-4:
+            continue
         b = jianpu.bar_index_of(spans, st)
         _lo, hi, _m = spans[b]
         nxt_st = groups[i + 1][1] if i + 1 < len(groups) else hi
@@ -266,11 +269,13 @@ def detect_mode(score: jianpu.Score) -> tuple[str, int]:
     if not mel:
         return "major", do_pc
 
-    # 统计 12 音级时长分布（重拍和收尾音加权）
-    bar_len = bar_len_of(score.meter)
+    # 统计 12 音级时长分布（重拍和收尾音加权，兼容变拍小节边界）
+    spans = bar_spans_of(score)
     hist = [0.0] * 12
     for n in mel:
-        w = n.dur * (1.35 if (n.start % bar_len) < 1e-4 else 1.0)
+        bi = jianpu.bar_index_of(spans, n.start)
+        b_lo = spans[bi][0] if bi < len(spans) else 0.0
+        w = n.dur * (1.35 if abs(n.start - b_lo) < 1e-4 else 1.0)
         hist[max(n.pitches) % 12] += w
 
     def corr(profile: list[float], shift: int) -> float:
@@ -780,13 +785,13 @@ def bar_energies(score: jianpu.Score, bars: int) -> list[float]:
         sec_map = []
         for s_beat, label in score.sections:
             sb = max(0, min(bars - 1, jianpu.bar_index_of(spans, s_beat)))
-            low = label.lower()
+            low = label.strip().lower()
             if any(k in low for k in ("高潮", "爆发", "climax")):
                 e = 0.88
-            elif any(k in low for k in ("副歌", "chorus", "b")):
-                e = 0.80
             elif any(k in low for k in ("导歌", "预副歌", "pre", "桥", "bridge", "推进")):
                 e = 0.64
+            elif any(k in low for k in ("副歌", "chorus")) or low in ("b", "b段", "part b"):
+                e = 0.80
             elif any(k in low for k in ("前奏", "尾奏", "intro", "outro", "尾声")):
                 e = 0.28
             elif any(k in low for k in ("间奏", "interlude")):
@@ -1038,9 +1043,6 @@ def _emit_melody_notes(track: Track, rh_notes: list[jianpu.Note],
             in_slur = max(0, in_slur - n.slur_end)
 
 
-INTRO_MODES = ("none", "cue", "2bar", "4bar")
-
-
 def _select_cue_chord(entry_ch: Chord, first_pitch: int | None,
                       mode: str, tonic: int) -> Chord:
     """为开口第一音挑选最协和的定音引子和弦：优先用首小节和弦，若与开口音半音摩擦则选包含该音的调内主/下属/属和弦。"""
@@ -1088,13 +1090,14 @@ def _add_pitch_cue_intro(piano: Track | None, strings: Track | None,
         deep_lh = lh - 12 if lh - 12 >= 31 else lh
         mid_hi = min(69, (cue_p - 3) if (cue_p is not None and cue_p >= 58) else 67)
         mid_v = patterns.voicing(ch.pcs, lo=max(46, mid_hi - 14), hi=max(56, mid_hi))
-        roll_notes = sorted(set([deep_lh, lh] + mid_v + ([cue_p] if cue_p is not None else [])))
-        # 第 1 拍：温暖宽广的滚奏定音和弦，最高音轻亮突出开口音高
-        patterns._piano_hit(piano, t0, max(0.5, dur - 0.14), roll_notes,
-                            56, rng, score.tempo, jitter=2.0, roll_ms=26.0)
+        roll_base = sorted(set([deep_lh, lh] + mid_v) - ({cue_p} if cue_p is not None else set()))
+        # 第 1 拍：温暖宽广的滚奏定音和弦，最高音轻亮突出开口音高（避免重复叠击同一音高）
+        if roll_base:
+            patterns._piano_hit(piano, t0, max(0.5, dur - 0.14), roll_base,
+                                56, rng, score.tempo, jitter=2.0, roll_ms=26.0)
         if cue_p is not None:
-            # 最高声部主音定音铃音略微清晰一点，确保一眼一耳锁定开口音高
-            cue_delay = patterns._ms_to_beats(26.0 * max(1, len(roll_notes) - 1), score.tempo)
+            # 最高声部主音定音铃音紧随滚奏之后单独发声，确保一眼一耳锁定开口音高
+            cue_delay = patterns._ms_to_beats(26.0 * len(roll_base), score.tempo)
             piano.add(t0 + cue_delay, max(0.5, dur - cue_delay - 0.14), cue_p, 68)
             # 半小节处轻点一次「伴随三/五度 + 开口音」，同时给出节拍律动与准确音高
             if dur >= 2.5:

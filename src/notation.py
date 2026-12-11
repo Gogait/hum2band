@@ -250,6 +250,7 @@ class NotationCanvas:
         self._last = None
         self._resize_job: str | None = None
         self._last_width = 0
+        self._cur_cursor = ""
         self.canvas.bind("<Button-1>", self._click)
         self.canvas.bind("<Double-Button-1>", self._double_click)
         self.canvas.bind("<Button-3>", self._right_click)
@@ -423,7 +424,7 @@ class NotationCanvas:
         """在指定小节与小节内比例 frac (0..1) 处显示平滑播放游标。"""
         self.hide_cursor()
         if 0 <= bar < len(self.bar_boxes):
-            x0, y0, x1, y1 = self.bar_boxes[bar]
+            x0, y0, _x1, y1 = self.bar_boxes[bar]
             if bar < len(self.bar_note_x):
                 nx0, nx1 = self.bar_note_x[bar]
                 cx = nx0 + max(0.0, min(1.0, frac)) * max(1.0, nx1 - nx0)
@@ -508,11 +509,14 @@ class NotationCanvas:
     def _motion(self, event: tk.Event) -> None:
         x = self.canvas.canvasx(event.x)
         y = self.canvas.canvasy(event.y)
+        want = ""
         for x0, y0, x1, y1, _kind, _payload in reversed(self.hits):
             if x0 <= x <= x1 and y0 <= y <= y1:
-                self.canvas.configure(cursor="hand2")
-                return
-        self.canvas.configure(cursor="")
+                want = "hand2"
+                break
+        if want != self._cur_cursor:
+            self._cur_cursor = want
+            self.canvas.configure(cursor=want)
 
     def _on_resize(self, event: tk.Event) -> None:
         if not self._last:
@@ -557,7 +561,7 @@ class NotationCanvas:
         cur: list[tuple[float, float, int, float]] = []
         cur_gid = -1
         for it in items:
-            x0, x1, n_ul, rel_b = it
+            _x0, _x1, n_ul, rel_b = it
             if n_ul <= 0:
                 if cur:
                     runs.append(cur)
@@ -787,7 +791,7 @@ class NotationCanvas:
             for _ in range(sc_e):
                 if not stack:
                     break
-                x0, y0, s0, s0_x0, s0_x1 = stack.pop()
+                x0, y0, s0, _s0_x0, s0_x1 = stack.pop()
                 if s0 == s_idx:
                     if abs(cx - x0) < 2.0:
                         continue
@@ -849,8 +853,8 @@ class NotationCanvas:
             if len(pts_list) < 2:
                 continue
             for idx in range(len(pts_list) - 1):
-                x0, y0, s0, s0_x0, s0_x1 = pts_list[idx]
-                x1, y1, s1, s1_x0, s1_x1 = pts_list[idx + 1]
+                x0, y0, s0, _s0_x0, s0_x1 = pts_list[idx]
+                x1, y1, s1, s1_x0, _s1_x1 = pts_list[idx + 1]
                 if s0 == s1:
                     if x1 - x0 < 4.0:
                         continue
@@ -887,7 +891,7 @@ class NotationCanvas:
             if not (0 <= b0 < bars):
                 continue
             n_end = n.start + n.dur
-            lo0, hi0, _ = spans[b0]
+            _lo0, hi0, _ = spans[b0]
             seg0_dur = round(min(n.dur, max(0.125, hi0 - n.start)), 6)
             buckets[b0].append((n, n.start, seg0_dur, False))
             if n.pitches and n_end > hi0 + 1e-4:
@@ -1002,10 +1006,31 @@ class NotationCanvas:
         step = bar_len / len(chs)
         return [(i * step, step, ch) for i, ch in enumerate(chs)]
 
-    def _bass_pitch(self, chord, score) -> int:
-        """简谱伴奏行根音：跟随和弦与整体左手八度偏移。"""
-        v = chord_voicing(chord, getattr(score, "lh_shift", 0))
-        return v[0] if v else 48
+    def _build_disp_notes(self, segs_b: list[tuple[object, float, float, bool]]
+                          ) -> tuple[list, dict[int, tuple[object, bool]]]:
+        """构造轻量显示代理，使跨小节延音续段在目标小节正常画出，同时映射回原 Note 对象。"""
+        disp_notes: list = []
+        disp_orig: dict[int, tuple[object, bool]] = {}
+        for orig_n, seg_s, seg_d, is_cont in segs_b:
+            if not is_cont and abs(seg_d - orig_n.dur) < 1e-5:
+                disp_notes.append(orig_n)
+                disp_orig[id(orig_n)] = (orig_n, False)
+            else:
+                proxy = jianpu.Note(
+                    seg_s, seg_d, list(orig_n.pitches), orig_n.voice,
+                    slur_start=0 if is_cont else orig_n.slur_start,
+                    slur_end=orig_n.slur_end if is_cont else 0,
+                    fermata=orig_n.fermata if (not is_cont or seg_s + seg_d >= orig_n.start + orig_n.dur - 1e-4) else False,
+                    staccato=False if is_cont else orig_n.staccato,
+                    accent=False if is_cont else orig_n.accent,
+                    tuplet=orig_n.tuplet,
+                    grace=[] if is_cont else list(orig_n.grace),
+                    dynamic="" if is_cont else orig_n.dynamic,
+                    lyrics={} if is_cont else dict(orig_n.lyrics),
+                )
+                disp_notes.append(proxy)
+                disp_orig[id(proxy)] = (orig_n, is_cont)
+        return disp_notes, disp_orig
 
     def _bar_notes_map(self, score, spans: list[tuple[float, float, tuple[int, int]]],
                        bars: int, is_lh: bool = False) -> list[list]:
@@ -1363,29 +1388,7 @@ class NotationCanvas:
 
                 # 旋律行（右手，防重叠布局 + 成组连线节奏型 + 跨小节延音线 + 专业符号）
                 bar_right = bx + bw - 6 * z
-                segs_b = bar_mel_segs[b]
-                # 构造轻量显示代理，使跨小节延音续段在目标小节正常画出并连出延音弧 `⌒`
-                disp_notes = []
-                disp_orig: dict[int, tuple[object, bool]] = {}
-                for orig_n, seg_s, seg_d, is_cont in segs_b:
-                    if not is_cont and abs(seg_d - orig_n.dur) < 1e-5:
-                        disp_notes.append(orig_n)
-                        disp_orig[id(orig_n)] = (orig_n, False)
-                    else:
-                        proxy = jianpu.Note(
-                            seg_s, seg_d, list(orig_n.pitches), orig_n.voice,
-                            slur_start=0 if is_cont else orig_n.slur_start,
-                            slur_end=orig_n.slur_end if is_cont else 0,
-                            fermata=orig_n.fermata if (not is_cont or seg_s + seg_d >= orig_n.start + orig_n.dur - 1e-4) else False,
-                            staccato=False if is_cont else orig_n.staccato,
-                            accent=False if is_cont else orig_n.accent,
-                            tuplet=orig_n.tuplet,
-                            grace=[] if is_cont else list(orig_n.grace),
-                            dynamic="" if is_cont else orig_n.dynamic,
-                            lyrics={} if is_cont else dict(orig_n.lyrics),
-                        )
-                        disp_notes.append(proxy)
-                        disp_orig[id(proxy)] = (orig_n, is_cont)
+                disp_notes, disp_orig = self._build_disp_notes(bar_mel_segs[b])
                 laid = self._layout_bar_notes(disp_notes, b_lo, bar_len, nx0, nx1, z)
                 mel_ul_items: list[tuple[float, float, int, float]] = []
                 for ni, (dnote, x) in enumerate(laid):
@@ -1475,15 +1478,16 @@ class NotationCanvas:
             self._draw_tie_arcs(c, tie_chains, z)
 
     def _draw_octave_dots(self, c: tk.Canvas, cx: float, base: float,
-                          shift: int, n_underlines: int, z: float) -> None:
+                          shift: int, n_underlines: int, z: float,
+                          color: str = INK) -> None:
         r = 1.6 * z
         for i in range(max(0, shift)):
             cy = base - 16 * z - i * 6 * z
-            c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=INK, outline=INK)
+            c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=color, outline=color)
         low_start = base + 12 * z + n_underlines * 3.5 * z + 3.5 * z
         for i in range(max(0, -shift)):
             cy = low_start + i * 6 * z
-            c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=INK, outline=INK)
+            c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=color, outline=color)
 
     def _jianpu_note(self, c: tk.Canvas, x: float, base: float, note, score,
                      step_px: float, bar_right: float, font_num, selected,
@@ -1520,14 +1524,14 @@ class NotationCanvas:
             bb = c.bbox(tid)
             if bb:
                 if hit_kind == "note":
-                    self._note_boxes[id(note)] = (bb[1], bb[3])
+                    self._note_boxes.setdefault(id(h_payload), (bb[1], bb[3]))
                 self._hit(bb[0] - 4, bb[1] - 4, bb[2] + 4, bb[3] + 4, hit_kind, h_payload)
                 if sel_now:
                     pill = c.create_rectangle(bb[0] - 4, bb[1] - 3, bb[2] + 4, bb[3] + 3,
                                               fill=pill_fill, outline=pill_out, width=2)
                     c.tag_lower(pill, tid)
                 ul_x1 = self._jianpu_dur(c, bb[0], bb[2], base, note.dur, step_px,
-                                         bar_right, font_num, z, draw_ul=draw_ul)
+                                         bar_right, font_num, z, draw_ul=draw_ul, color=ink_color)
                 cx = (bb[0] + bb[2]) * 0.5
                 top_y = bb[1] - 2 * z
                 if getattr(note, "fermata", False):
@@ -1545,16 +1549,16 @@ class NotationCanvas:
             if not bb:
                 return None
             if hit_kind == "note":
-                self._note_boxes[id(note)] = (bb[1], bb[3])
+                self._note_boxes.setdefault(id(h_payload), (bb[1], bb[3]))
             self._hit(bb[0] - 4, bb[1] - 4, bb[2] + 4, bb[3] + 4, hit_kind, h_payload)
             if sel_now:
                 pill = c.create_rectangle(bb[0] - 4, bb[1] - 3, bb[2] + 4, bb[3] + 3,
                                           fill=pill_fill, outline=pill_out, width=2)
                 c.tag_lower(pill, tid)
             dot_cx = bb[0] + (bb[2] - bb[0]) * (0.72 if acc else 0.5)
-            self._draw_octave_dots(c, dot_cx, base, shift, n_ul, z)
+            self._draw_octave_dots(c, dot_cx, base, shift, n_ul, z, color=ink_color)
             ul_x1 = self._jianpu_dur(c, bb[0], bb[2], base, note.dur, step_px,
-                                     bar_right, font_num, z, draw_ul=draw_ul)
+                                     bar_right, font_num, z, draw_ul=draw_ul, color=ink_color)
             top_y = base - 16 * z - max(0, shift) * 6 * z
         else:
             # 专业钢琴简谱纵排柱式和弦（低音在下，高音在上，一目了然且不拥挤！）
@@ -1580,7 +1584,7 @@ class NotationCanvas:
             c.create_line(bb[0] - 2 * z, bb[1] + 1, bb[0] - 2 * z, bb[3] - 1,
                           fill="#6b859e", width=1.1)
             if hit_kind == "note":
-                self._note_boxes[id(note)] = (bb[1], bb[3])
+                self._note_boxes.setdefault(id(h_payload), (bb[1], bb[3]))
             self._hit(bb[0] - 4, bb[1] - 3, bb[2] + 4, bb[3] + 3, hit_kind, h_payload)
             if sel_now:
                 pill = c.create_rectangle(bb[0] - 4, bb[1] - 2, bb[2] + 4, bb[3] + 2,
@@ -1589,7 +1593,7 @@ class NotationCanvas:
             dot_cx = (bb[0] + bb[2]) * 0.5
             shift = stack_notes[0][2]
             ul_x1 = self._jianpu_dur(c, bb[0], bb[2], base, note.dur, step_px,
-                                     bar_right, font_num, z, draw_ul=draw_ul)
+                                     bar_right, font_num, z, draw_ul=draw_ul, color=ink_color)
             top_y = bb[1] - 2 * z
 
         if not is_lh:
@@ -1611,19 +1615,20 @@ class NotationCanvas:
 
     def _jianpu_dur(self, c: tk.Canvas, x0: float, x1: float, base: float,
                     dur: float, step_px: float, bar_right: float,
-                    font_num, z: float, draw_ul: bool = True) -> float:
+                    font_num, z: float, draw_ul: bool = True,
+                    color: str = INK) -> float:
         n_ul = _underlines(dur)
         ul_end = max(float(x1), float(x0) + 9 * z)
         if _is_dotted_jianpu(dur):
             dt = c.create_text(x1 + 2 * z, base - 1, anchor="w", text="·",
-                               font=font_num, fill=INK)
+                               font=font_num, fill=color)
             dbb = c.bbox(dt)
             if dbb:
                 ul_end = max(ul_end, float(dbb[2]))
         if draw_ul:
             for i in range(n_ul):
                 uy = base + 12.5 * z + i * 3.6 * z
-                c.create_line(x0, uy, ul_end, uy, fill=INK, width=max(1.2, 1.4 * z))
+                c.create_line(x0, uy, ul_end, uy, fill=color, width=max(1.2, 1.4 * z))
         # 多拍延音线（2 拍 1 个 `-`，3 拍 2 个 `-`，4 拍 3 个 `-`；支持 2.5/3.5 等复合拍不丢 `-`），严禁越出小节线
         if dur >= 2.0 - 1e-5:
             dashes = int(math.floor(dur + 1e-5)) - 1
@@ -1631,7 +1636,7 @@ class NotationCanvas:
                 dx = x0 + k * step_px
                 if dx < bar_right - 4 * z:
                     c.create_text(dx, base, anchor="w", text="-",
-                                  font=font_num, fill=INK)
+                                  font=font_num, fill=color)
         return ul_end
 
     def _jianpu_bass(self, c: tk.Canvas, x: float, base: float, pitch: int,
@@ -1907,33 +1912,13 @@ class NotationCanvas:
                                              font_chord, b, last_bb)
 
                 # 旋律（高音谱表，防重叠布局 + 专业节拍连杠 + 跨小节延音线 + 专业符号）
-                segs_b = bar_mel_segs[b]
-                disp_notes = []
-                disp_orig: dict[int, tuple[object, bool]] = {}
-                for orig_n, seg_s, seg_d, is_cont in segs_b:
-                    if not is_cont and abs(seg_d - orig_n.dur) < 1e-5:
-                        disp_notes.append(orig_n)
-                        disp_orig[id(orig_n)] = (orig_n, False)
-                    else:
-                        proxy = jianpu.Note(
-                            seg_s, seg_d, list(orig_n.pitches), orig_n.voice,
-                            slur_start=0 if is_cont else orig_n.slur_start,
-                            slur_end=orig_n.slur_end if is_cont else 0,
-                            fermata=orig_n.fermata if (not is_cont or seg_s + seg_d >= orig_n.start + orig_n.dur - 1e-4) else False,
-                            staccato=False if is_cont else orig_n.staccato,
-                            accent=False if is_cont else orig_n.accent,
-                            tuplet=orig_n.tuplet,
-                            grace=[] if is_cont else list(orig_n.grace),
-                            dynamic="" if is_cont else orig_n.dynamic,
-                            lyrics={} if is_cont else dict(orig_n.lyrics),
-                        )
-                        disp_notes.append(proxy)
-                        disp_orig[id(proxy)] = (orig_n, is_cont)
+                disp_notes, disp_orig = self._build_disp_notes(bar_mel_segs[b])
                 laid = self._layout_bar_notes(disp_notes, b_lo, bar_len, nx0, nx1, z)
                 rh_ancs = self._draw_staff_voice_bar(
                     c, laid, b_lo, bm, treble_top, TREBLE_BASE, ls, score,
                     None if sel_target == "lyric" else selected, z,
                     stem_len=3.4, ink_color=INK, is_melody=True,
+                    disp_orig=disp_orig,
                 )
                 for idx_a, (n_ref, ax, ay) in enumerate(rh_ancs):
                     orig_n, is_cont = disp_orig.get(id(n_ref), (n_ref, False))
@@ -2001,7 +1986,8 @@ class NotationCanvas:
                               stem_len: float = 3.4, ink_color: str = INK,
                               is_melody: bool = True,
                               auto_bar: int | None = None,
-                              selected_lh: tuple[int, int] | None = None) -> list[tuple[object, float, float]]:
+                              selected_lh: tuple[int, int] | None = None,
+                              disp_orig: dict[int, tuple[object, bool]] | None = None) -> list[tuple[object, float, float]]:
         """把一个小节的一行五线谱音符分组连杠绘制（前八后十六、前十六后八、四十六、附点八分+十六分均连杠）。"""
         g_size = self._beat_group_size(meter)
         # 先找出可连杠的连续区间（同拍内连续 >=2 个带符尾的非休止音符）
@@ -2031,9 +2017,10 @@ class NotationCanvas:
         anchors: list[tuple[object, float, float]] = []
 
         for idx, (note, x) in enumerate(laid):
+            orig_n = disp_orig[id(note)][0] if (disp_orig and id(note) in disp_orig) else note
             if not note.pitches:
                 if auto_bar is None:
-                    self._rest(c, x, top, ls, note.dur, note, selected, z)
+                    self._rest(c, x, top, ls, note.dur, orig_n, selected, z)
                     if is_melody:
                         if getattr(note, "fermata", False):
                             self._draw_fermata(c, x, top - 4 * z, z)
@@ -2041,10 +2028,16 @@ class NotationCanvas:
                 continue
 
             in_beam = idx in beamed_set
-            hk = "lh_auto" if auto_bar is not None else None
-            hp = (auto_bar, idx, round(note.start - b_lo, 6), note.dur, list(note.pitches)) if auto_bar is not None else None
-            sel_flag = (selected_lh == (auto_bar, idx)) if auto_bar is not None else False
-            note_arg = None if auto_bar is not None else note
+            if auto_bar is not None:
+                hk = "lh_auto"
+                hp = (auto_bar, idx, round(note.start - b_lo, 6), note.dur, list(note.pitches))
+                sel_flag = (selected_lh == (auto_bar, idx))
+                note_arg = None
+            else:
+                hk = "note"
+                hp = orig_n
+                sel_flag = (selected is orig_n)
+                note_arg = note
 
             # 为连杠音符统一先跳过独立符干/符尾，只画符头/升降/加线/命中框
             anc = self._staff_note(
@@ -2093,9 +2086,6 @@ class NotationCanvas:
         order_map = {id(n): i for i, (n, _x) in enumerate(laid)}
         anchors.sort(key=lambda a: order_map.get(id(a[0]), 0))
         return anchors
-
-    def _voicing(self, chord, lh_shift: int = 0) -> list[int]:
-        return chord_voicing(chord, lh_shift)
 
     def _rest(self, c: tk.Canvas, x: float, top: float, ls: float,
               dur: float, note, selected, z: float) -> None:
@@ -2218,9 +2208,11 @@ class NotationCanvas:
             hy1 = max(b[3] for b in all_bbs)
             top_anchor_y = min(top - 3 * z, hy0 - 4 * z)
             if note is not None:
-                self._note_boxes[id(note)] = (hy0, hy1)
-                self._hit(hx0 - 6, hy0 - 5, hx1 + 6, hy1 + 5, "note", note)
-                if selected is note:
+                h_pl = hit_payload if hit_payload is not None else note
+                h_k = hit_kind or "note"
+                self._note_boxes.setdefault(id(h_pl), (hy0, hy1))
+                self._hit(hx0 - 6, hy0 - 5, hx1 + 6, hy1 + 5, h_k, h_pl)
+                if is_selected or (selected is note) or (selected is h_pl):
                     out_col = CHORD if note.voice == "LH" else ACCENT
                     c.create_rectangle(hx0 - 8, hy0 - 6, hx1 + 8, hy1 + 6,
                                        outline=out_col, width=2)

@@ -18,8 +18,6 @@ import numpy as np
 import improvise
 import render
 
-SR_DEFAULT = 48000
-
 
 def read_wav(path: str) -> tuple[np.ndarray, int]:
     with wave.open(path, "rb") as w:
@@ -53,9 +51,15 @@ def audio_stats(a: np.ndarray, sr: int) -> dict:
     mono = a.mean(axis=1)
     peak = float(np.max(np.abs(a))) if len(a) else 0.0
     rms = float(np.sqrt(np.mean(mono ** 2))) if len(a) else 0.0
-    hop = int(sr * 0.01)
-    frames = [mono[i:i + hop] for i in range(0, max(1, len(mono) - hop), hop)]
-    quiet = sum(1 for f in frames if len(f) and np.sqrt(np.mean(f ** 2)) < 0.00316)
+    hop = max(1, int(sr * 0.01))
+    n_full = len(mono) // hop
+    if n_full > 0:
+        frms = np.sqrt(np.mean(mono[:n_full * hop].reshape(n_full, hop) ** 2, axis=1))
+        quiet = int(np.sum(frms < 0.00316))
+        n_frames = n_full
+    else:
+        quiet = 1 if rms < 0.00316 else 0
+        n_frames = 1
     clipped = int(np.sum(np.abs(a) >= 0.999))
     step = float(np.max(np.abs(np.diff(a, axis=0)))) if len(a) > 1 else 0.0
     return {
@@ -66,7 +70,7 @@ def audio_stats(a: np.ndarray, sr: int) -> dict:
         "clipped_samples": clipped,
         "max_step": round(step, 3),
         "dc": round(float(np.max(np.abs(a.mean(axis=0)))) if len(a) else 0.0, 5),
-        "silence_ratio": round(quiet / max(1, len(frames)), 3),
+        "silence_ratio": round(quiet / max(1, n_frames), 3),
     }
 
 
@@ -97,9 +101,14 @@ def _chroma(a: np.ndarray, sr: int, n_fft: int = 8192, hop: int = 4096):
 
 def _onset_env(a: np.ndarray, sr: int, hop: int = 512, win: int = 1024):
     mono = a.mean(axis=1)
-    env = np.array([np.sqrt(np.mean(mono[s:s + win] ** 2))
-                    for s in range(0, max(1, len(mono) - win), hop)], np.float32)
-    return env
+    if len(mono) < win:
+        return np.array([float(np.sqrt(np.mean(mono ** 2)))] if len(mono) else [], np.float32)
+    n_frames = (len(mono) - win) // hop + 1
+    sq = mono.astype(np.float64) ** 2
+    cs = np.concatenate(([0.0], np.cumsum(sq)))
+    starts = np.arange(n_frames) * hop
+    means = (cs[starts + win] - cs[starts]) / float(win)
+    return np.sqrt(np.maximum(0.0, means)).astype(np.float32)
 
 
 def tempo_estimate(a: np.ndarray, sr: int) -> float:
@@ -194,10 +203,12 @@ def harmony_fit(a: np.ndarray, sr: int, harmony: list,
             w_sum += dur_w
         if w_sum <= 0:
             if is_spans and b < len(bar_len_or_spans):
-                bt0, bt1 = bar_len_or_spans[b][0] * spb, bar_len_or_spans[b][1] * spb
+                bt0 = (beat_offset + bar_len_or_spans[b][0]) * spb
+                bt1 = (beat_offset + bar_len_or_spans[b][1]) * spb
             else:
                 bl = float(bar_len_or_spans) if not is_spans else 4.0
-                bt0, bt1 = b * bl * spb, (b + 1) * bl * spb
+                bt0 = (beat_offset + b * bl) * spb
+                bt1 = (beat_offset + (b + 1) * bl) * spb
             bar_span = max(1e-6, bt1 - bt0)
             mask = (times >= bt0) & (times < bt1)
             if not mask.any():
@@ -247,7 +258,9 @@ def grid_stats(song, tempo: int) -> dict:
 
 
 def melody_stats(score, series: list[tuple], beat_offset: float = 0.0) -> dict:
-    starts = np.array([s[0] for s in series]) if series else np.zeros(1)
+    if not series:
+        return {"chord_tone": 0.0, "clash_beats": 0.0}
+    starts = np.array([s[0] for s in series])
     tone = total = clash = 0.0
     for n in score.notes:
         if not n.pitches or n.voice == "LH":
@@ -268,16 +281,7 @@ def melody_stats(score, series: list[tuple], beat_offset: float = 0.0) -> dict:
     }
 
 
-def stem_balance(items: list[tuple[str, str, float]]) -> dict:
-    """items = [(名字, wav路径, 混音增益)]，按有效 RMS 返回相对电平（dB，最大值=0）。"""
-    levels = {}
-    for name, path, gain in items:
-        try:
-            a, sr = read_wav(path)
-        except Exception:
-            continue
-        rms = render.active_rms(a, sr) * gain
-        levels[name] = _db(rms)
+def _stem_balance_from_levels(levels: dict[str, float]) -> dict:
     if not levels:
         return {}
     top = max(levels.values())
@@ -290,28 +294,44 @@ def stem_balance(items: list[tuple[str, str, float]]) -> dict:
     return rel
 
 
+def stem_balance(items: list[tuple[str, str, float]]) -> dict:
+    """items = [(名字, wav路径, 混音增益)]，按有效 RMS 返回相对电平（dB，最大值=0）。"""
+    levels = {}
+    for name, path, gain in items:
+        try:
+            a, sr = read_wav(path)
+        except Exception:
+            continue
+        rms = render.active_rms(a, sr) * gain
+        levels[name] = _db(rms)
+    return _stem_balance_from_levels(levels)
+
+
 # ---------------------------------------------------------------- 汇总
 
 def report(wav: str, score, harmony: list, song,
            stems: list[tuple[str, str, float]] | None = None) -> tuple[str, dict]:
     a, sr = read_wav(wav)
-    bar_len = score.meter[0] * 4.0 / max(score.meter[1], 1)
 
     dry = a
+    bal: dict = {}
     if stems:
         n = 0
         parts = []
-        for _name, path, gain in stems:
+        levels: dict[str, float] = {}
+        for name, path, gain in stems:
             try:
-                x, _ = read_wav(path)
+                x, x_sr = read_wav(path)
             except Exception:
                 continue
+            levels[name] = _db(render.active_rms(x, x_sr) * gain)
             parts.append((x, gain))
             n = max(n, len(x))
         if parts:
             dry = np.zeros((n, 2), np.float32)
             for x, g in parts:
                 dry[:len(x)] += x * g
+        bal = _stem_balance_from_levels(levels)
 
     import jianpu as _jp
     aud = audio_stats(a, sr)
@@ -322,7 +342,6 @@ def report(wav: str, score, harmony: list, song,
     fit = harmony_fit(dry, sr, harmony, spans, score.tempo, beat_offset=intro_off)
     series = chord_series(harmony, spans, score.tempo, beat_offset=intro_off)
     mel = melody_stats(score, series, beat_offset=intro_off)
-    bal = stem_balance(stems) if stems else {}
     fill_chk = improvise.check_fills_clean(getattr(song, "fills", []), score, beat_offset=intro_off)
 
     tempo_ok = _tempo_matches(bpm, score.tempo)
@@ -391,9 +410,3 @@ def report(wav: str, score, harmony: list, song,
             "harmony": fit, "melody": mel, "balance": bal,
             "improv": fill_chk, "passed": not bad}
     return "\n".join(lines), data
-
-
-def quick_chords(harmony: list) -> str:
-    """一行和弦串，给界面和日志用。"""
-    from arrange import harmony_labels
-    return " ".join(harmony_labels(harmony))

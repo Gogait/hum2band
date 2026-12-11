@@ -107,15 +107,15 @@ class JianpuGlyphNet:
     """3 层全连接神经网络（BatchNorm 已折叠进权重，纯 NumPy 矩阵乘极速推理）。"""
 
     def __init__(self, weights_path: str = _DEFAULT_WEIGHTS):
-        data = np.load(weights_path)
-        self.mean = data["mean"].astype(np.float32)
-        self.std = data["std"].astype(np.float32)
-        self.w1 = data["w1"].astype(np.float32)
-        self.b1 = data["b1"].astype(np.float32)
-        self.w2 = data["w2"].astype(np.float32)
-        self.b2 = data["b2"].astype(np.float32)
-        self.w3 = data["w3"].astype(np.float32)
-        self.b3 = data["b3"].astype(np.float32)
+        with np.load(weights_path) as data:
+            self.mean = data["mean"].astype(np.float32)
+            self.std = data["std"].astype(np.float32)
+            self.w1 = data["w1"].astype(np.float32)
+            self.b1 = data["b1"].astype(np.float32)
+            self.w2 = data["w2"].astype(np.float32)
+            self.b2 = data["b2"].astype(np.float32)
+            self.w3 = data["w3"].astype(np.float32)
+            self.b3 = data["b3"].astype(np.float32)
 
     def predict_proba_vec(self, x: np.ndarray) -> np.ndarray:
         z = (x - self.mean) / self.std

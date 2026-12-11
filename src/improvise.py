@@ -358,8 +358,10 @@ def _score_candidate(kind: str, evs: list[Event], gap: Gap, style: str) -> float
     # 尾音自然衔接到下一个和弦音加分
     if gap.next_pcs:
         nxt_set = set(gap.next_pcs)
-        dist = min(((evs[-1].pitch - pc) % 12 for pc in nxt_set), default=6)
-        dist = min(dist, 12 - dist)
+        dist = min(
+            (min((evs[-1].pitch - pc) % 12, (pc - evs[-1].pitch) % 12) for pc in nxt_set),
+            default=6,
+        )
         if dist in (1, 2):
             score += 1.6
     # 风格偏好

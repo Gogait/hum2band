@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import shutil
@@ -57,11 +58,6 @@ def read_chord_bars(text: str) -> list[list[str]]:
     return out
 
 
-def read_chord_line(text: str) -> list[str]:
-    """兼容旧接口：返回扁平化的小节和弦串（每小节用 / 拼接）。"""
-    return ["/".join(b) for b in read_chord_bars(text)]
-
-
 def _safe_name(name: str) -> str:
     bad = '<>:"/\\|?*\n\r\t'
     out = "".join("_" if c in bad else c for c in name).strip(" .")
@@ -109,17 +105,31 @@ def render_song_wav(song: events.Song, out_wav: str,
     wavs: dict[str, str] = {}
     try:
         total = len(names)
-        for i, name in enumerate(names):
-            frac = 0.08 + 0.72 * (i / max(total, 1))
-            say(frac, f"渲染{arrange.PART_NAMES.get(name, name)}"
-                      f"（{'sfizz' if name in SFIZZ_PARTS else 'FluidSynth'}）……")
+
+        def _render_one(name: str) -> tuple[str, str]:
             mid = events.write_smf(events.subset(song, [name]),
                                    os.path.join(wdir, f"{name}.mid"))
             out = os.path.join(wdir, f"{name}.wav")
             if name in SFIZZ_PARTS:
-                wavs[name] = render.render_piano(mid, out)
-            else:
-                wavs[name] = render.render_band(mid, out)
+                return name, render.render_piano(mid, out)
+            return name, render.render_band(mid, out)
+
+        if total == 1:
+            n0 = names[0]
+            say(0.12, f"渲染{arrange.PART_NAMES.get(n0, n0)}"
+                      f"（{'sfizz' if n0 in SFIZZ_PARTS else 'FluidSynth'}）……")
+            _, wavs[n0] = _render_one(n0)
+        else:
+            say(0.10, f"并行渲染 {total} 条音轨（sfizz / FluidSynth）……")
+            done = 0
+            with ThreadPoolExecutor(max_workers=min(4, total)) as pool:
+                futs = {pool.submit(_render_one, nm): nm for nm in names}
+                for fut in as_completed(futs):
+                    nm, wpath = fut.result()
+                    wavs[nm] = wpath
+                    done += 1
+                    frac = 0.12 + 0.70 * (done / total)
+                    say(frac, f"已完成 {arrange.PART_NAMES.get(nm, nm)}（{done}/{total}）")
 
         say(0.86, "混音……")
         rms_map = target_rms_for(names)
@@ -156,8 +166,8 @@ def generate(text: str, out_prefix: str | None = None, style: str = "auto",
 
     if parts is None:
         parts = dict(arrange.DEFAULT_PARTS)
-        if with_melody:
-            parts["melody"] = True
+        if with_melody is not None:
+            parts["melody"] = bool(with_melody)
 
     say(0.14, "配和弦……")
     bars = arrange.bar_count(score)

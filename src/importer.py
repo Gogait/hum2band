@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import os
@@ -126,8 +127,7 @@ def _best_octave(pitches: list[int], key: str) -> int:
     return max(3, min(6, oct_est))
 
 
-def _events_to_melody_notes(raw: list[tuple[float, float, int]],
-                            bar_len: float) -> list[jianpu.Note]:
+def _events_to_melody_notes(raw: list[tuple[float, float, int]]) -> list[jianpu.Note]:
     """把 (start, dur, pitch) 序列按起音聚类成单声部主旋律（同时发声保留和弦或高音）。"""
     if not raw:
         return []
@@ -171,8 +171,19 @@ def _events_to_melody_notes(raw: list[tuple[float, float, int]],
 def _load_xml_root(path: str) -> ET.Element:
     if path.lower().endswith(".mxl"):
         with zipfile.ZipFile(path) as z:
-            # 优先读取 container.xml 指向的根乐谱，否则取第一个非 META-INF 的 .xml
-            names = [n for n in z.namelist()
+            # 优先读取 META-INF/container.xml 指向的根乐谱，否则取第一个非 META-INF 的 .xml
+            all_names = z.namelist()
+            if "META-INF/container.xml" in all_names:
+                try:
+                    croot = ET.fromstring(z.read("META-INF/container.xml"))
+                    for rf in croot.iter():
+                        if rf.tag.endswith("rootfile") and rf.get("full-path"):
+                            fp = rf.get("full-path", "").strip()
+                            if fp in all_names:
+                                return ET.fromstring(z.read(fp))
+                except Exception:
+                    pass
+            names = [n for n in all_names
                      if n.lower().endswith((".xml", ".musicxml"))
                      and not n.upper().startswith("META-INF/")]
             if not names:
@@ -234,7 +245,6 @@ def _clean_spurious_intro_parens(score: jianpu.Score) -> int:
                 and len(b_notes[0].pitches) == 1
                 and jianpu.midi_to_token(b_notes[0].pitches[0], score.key, score.octave) == "1"
                 and abs(b_notes[0].dur - (exp_bl + 1.0)) < 0.05):
-            cut_at = b_notes[0].start + exp_bl
             shift = 1.0
             b_notes[0].dur = round(exp_bl, 6)
             for n in score.notes:
@@ -450,6 +460,7 @@ def import_musicxml(path: str, title_override: str = "",
 
         for m_idx, m in enumerate(part.findall("measure")):
             pos = 0.0
+            last_note_pos = 0.0
             max_pos = 0.0
             for el in m:
                 if el.tag == "attributes":
@@ -502,8 +513,11 @@ def import_musicxml(path: str, title_override: str = "",
                     dur_raw = float(_xml_text(el, "duration", 0) or 0)
                     is_chord = el.find("chord") is not None
                     st = _xml_text(el, "staff", "1") or "1"
-                    start_local = (pos - dur_raw if is_chord else pos) / divisions
-                    if not is_chord:
+                    if is_chord:
+                        start_local = last_note_pos / divisions
+                    else:
+                        last_note_pos = pos
+                        start_local = pos / divisions
                         pos += dur_raw
                         max_pos = max(max_pos, pos)
                     if dur_raw <= 0 or el.find("rest") is not None:
@@ -639,15 +653,18 @@ def import_musicxml(path: str, title_override: str = "",
 
 def import_midi(path: str) -> ImportResult:
     """纯标准库解析标准 MIDI（SMF 0/1），提取主旋律轨转为 Score。"""
-    data = open(path, "rb").read()
-    if data[:4] != b"MThd":
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 14 or data[:4] != b"MThd":
         raise ValueError("不是标准 MIDI 文件")
-    _, _fmt, ntrks, ppq = struct.unpack(">IHHH", data[4:14])
-    pos = 14
+    hdr_len, _fmt, ntrks, ppq = struct.unpack(">IHHH", data[4:14])
+    if ppq <= 0 or (ppq & 0x8000):
+        raise ValueError("不支持的 MIDI 时间格式（SMPTE 或无效 PPQ）")
+    pos = max(14, 8 + hdr_len)
     tempo = 100
     meter = (4, 4)
+    midi_key: str | None = None
     by_ch: dict[int, list[tuple[float, float, int]]] = {}
-    open_notes: dict[tuple[int, int], list[int]] = {}
 
     def read_varint(p: int) -> tuple[int, int]:
         val = 0
@@ -666,23 +683,30 @@ def import_midi(path: str) -> ImportResult:
         p, end = pos + 8, min(len(data), pos + 8 + length)
         tick = 0
         status = 0
+        open_notes: dict[tuple[int, int], list[int]] = {}
         while p < end:
             delta, p = read_varint(p)
             tick += delta
             if p >= end:
                 break
             if data[p] == 0xFF:
+                if p + 1 >= end:
+                    break
                 meta = data[p + 1]
                 ln, q = read_varint(p + 2)
                 payload = data[q:q + ln]
-                if meta == 0x51 and ln == 3:
+                if meta == 0x51 and ln == 3 and len(payload) == 3:
                     us = (payload[0] << 16) | (payload[1] << 8) | payload[2]
                     if us > 0:
                         tempo = max(30, min(260, int(round(60_000_000 / us))))
-                elif meta == 0x58 and ln >= 2:
+                elif meta == 0x58 and ln >= 2 and len(payload) >= 2:
                     num, den = payload[0], 2 ** payload[1]
                     if num > 0 and den in (1, 2, 4, 8, 16):
                         meter = (num, den)
+                elif meta == 0x59 and ln >= 2 and len(payload) >= 2 and midi_key is None:
+                    sf = payload[0] - 256 if payload[0] >= 128 else payload[0]
+                    mi = payload[1]
+                    midi_key = (_FIFTHS_MINOR if mi == 1 else _FIFTHS_MAJOR).get(sf)
                 p = q + ln
                 continue
             if data[p] in (0xF0, 0xF7):
@@ -710,8 +734,6 @@ def import_midi(path: str) -> ImportResult:
                     )
             elif kind in (0xA0, 0xB0, 0xE0):
                 p += 2
-            elif kind in (0xC0, 0xD0):
-                p += 1
             else:
                 p += 1
         pos = end
@@ -722,20 +744,22 @@ def import_midi(path: str) -> ImportResult:
     # 选平均音高偏高且音符较多的通道作主旋律
     best_ch = max(by_ch, key=lambda c: (len(by_ch[c]) >= 4,
                                         sum(x[2] for x in by_ch[c]) / len(by_ch[c])))
-    bar_len = meter[0] * 4.0 / meter[1]
-    notes = _events_to_melody_notes(by_ch[best_ch], bar_len)
+    notes = _events_to_melody_notes(by_ch[best_ch])
     all_p = [p for n in notes for p in n.pitches]
 
-    # 简单判大调主音（覆盖最多音符的大调音阶）
-    best_key = "C"
-    best_score = -1
-    for kname in ("C", "G", "F", "D", "bB", "A", "bE", "E", "bA"):
-        do_pc = jianpu.key_info(kname)[0]
-        sc_set = {(do_pc + s) % 12 for s in (0, 2, 4, 5, 7, 9, 11)}
-        hit = sum(1 for p in all_p if (p % 12) in sc_set)
-        if hit > best_score:
-            best_score = hit
-            best_key = kname
+    # 优先用 MIDI 调号元事件（0x59），否则按音高覆盖率估大调
+    if midi_key:
+        best_key = midi_key
+    else:
+        best_key = "C"
+        best_score = -1
+        for kname in ("C", "G", "F", "D", "bB", "A", "bE", "E", "bA"):
+            do_pc = jianpu.key_info(kname)[0]
+            sc_set = {(do_pc + s) % 12 for s in (0, 2, 4, 5, 7, 9, 11)}
+            hit = sum(1 for p in all_p if (p % 12) in sc_set)
+            if hit > best_score:
+                best_score = hit
+                best_key = kname
 
     title = os.path.splitext(os.path.basename(path))[0] or "MIDI乐谱"
     sc = jianpu.Score(
@@ -1048,7 +1072,16 @@ def _import_visual(path: str, mode: str = "auto", pages: str = "all",
             say(0.25, "Dolce OMR 识谱中（含高密度节奏与歌词对齐）……")
             out_xml = os.path.join(workdir, "dolce_omr.musicxml")
             dolce_bridge.omr_to_musicxml(path, out_xml, kind="auto")
-            hdr = _fast_header(page_imgs[0]) if page_imgs else {}
+            # 区分五线谱与简谱，防止五线谱被误按简谱八度映射整体上移八度
+            is_jp = False
+            if page_imgs and os.path.exists(omr_py):
+                rd = _run_omr([omr_py, ocr_script, "--detect-type", page_imgs[0]], timeout=30)
+                if rd.returncode == 0 and rd.stdout.strip():
+                    try:
+                        is_jp = json.loads(rd.stdout.strip().splitlines()[-1]).get("kind") != "staff"
+                    except json.JSONDecodeError:
+                        is_jp = False
+            hdr = _fast_header(page_imgs[0]) if (is_jp and page_imgs) else {}
             say(0.85, "融合页眉元信息并转换谱面模型……")
             res = import_musicxml(
                 out_xml,
@@ -1056,7 +1089,7 @@ def _import_visual(path: str, mode: str = "auto", pages: str = "all",
                 key_override=hdr.get("key") or "",
                 tempo_override=hdr.get("tempo"),
                 meter_override=tuple(hdr["meter"]) if hdr.get("meter") else None,
-                is_jianpu_omr=True,
+                is_jianpu_omr=is_jp,
             )
             res.kind = f"{kind}-dolce"
             res.source_image = first_src_img
@@ -1163,52 +1196,86 @@ def _import_visual(path: str, mode: str = "auto", pages: str = "all",
             say(1.0, "识别完成")
             return res_d
 
-        # 自动模式：双引擎并行对比择优（仅需多 ~1.5 秒，彻底杜绝一首准另一首崩）
+        # 自动模式：双引擎真正并行运行并客观打分择优（拍照变拍与高清密集两头兼顾）
         can_dolce = dolce_bridge.available() and (kind == "image" or pages in ("", "all", "*", "全部"))
         res_cv: ImportResult | None = None
         res_dolce: ImportResult | None = None
         cv_err: Exception | None = None
         dolce_err: Exception | None = None
 
-        say(0.28, f"简谱双引擎识谱比对中（CV精分割 + Dolce，共 {len(page_imgs)} 页）……")
-        try:
-            res_cv = _run_cv_jianpu()
-        except Exception as e:
-            cv_err = e
-
+        say(0.28, f"简谱双引擎并行识谱比对中（CV精分割 + Dolce，共 {len(page_imgs)} 页）……")
         if can_dolce:
-            say(0.66, "运行 Dolce 高密度引擎并自动择优……")
+            dolce_xml = os.path.join(workdir, "jianpu_hybrid.musicxml")
+            src_for_dolce = page_imgs[0] if kind == "image" else path
+
+            def _run_dolce_omr_only() -> str:
+                return dolce_bridge.omr_to_musicxml(src_for_dolce, dolce_xml, kind="jianpu")
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_cv = pool.submit(_run_cv_jianpu)
+                fut_do = pool.submit(_run_dolce_omr_only)
+                try:
+                    res_cv = fut_cv.result()
+                except Exception as e:
+                    cv_err = e
+                dolce_ok = False
+                try:
+                    fut_do.result()
+                    dolce_ok = True
+                except Exception as e:
+                    dolce_err = e
+
+            if dolce_ok:
+                say(0.82, "融合页眉元信息并自动择优……")
+                try:
+                    # 复用 CV 页眉信息，省去重复 RapidOCR
+                    hdr = (
+                        {
+                            "title": res_cv.score.title,
+                            "key": res_cv.score.key,
+                            "meter": list(res_cv.score.meter),
+                            "tempo": res_cv.score.tempo,
+                        }
+                        if res_cv is not None
+                        else (_fast_header(page_imgs[0]) if page_imgs else {})
+                    )
+                    res_dolce = import_musicxml(
+                        dolce_xml,
+                        title_override=hdr.get("title") or title,
+                        key_override=hdr.get("key") or "",
+                        tempo_override=hdr.get("tempo"),
+                        meter_override=tuple(hdr["meter"]) if hdr.get("meter") else None,
+                        is_jianpu_omr=True,
+                    )
+                    res_dolce.kind = f"{kind}-jianpu"
+                    res_dolce.source_image = first_src_img
+                    res_dolce.source_pages = list(persisted_pages)
+                except Exception as e:
+                    dolce_err = e
+        else:
             try:
-                # 若 CV 引擎已精准提取到曲名/调号/拍号/速度，直接复用其页眉信息，省去重复 RapidOCR
-                hdr_from_cv = None
-                if res_cv is not None:
-                    hdr_from_cv = {
-                        "title": res_cv.score.title,
-                        "key": res_cv.score.key,
-                        "meter": list(res_cv.score.meter),
-                        "tempo": res_cv.score.tempo,
-                    }
-                res_dolce = _run_dolce_jianpu(hdr_cache=hdr_from_cv)
+                res_cv = _run_cv_jianpu()
             except Exception as e:
-                dolce_err = e
+                cv_err = e
 
         if res_cv is not None and res_dolce is not None:
-            q_cv, m_cv = _score_jianpu_candidate(res_cv.score)
-            q_do, m_do = _score_jianpu_candidate(res_dolce.score)
+            q_cv, _m_cv = _score_jianpu_candidate(res_cv.score)
+            q_do, _m_do = _score_jianpu_candidate(res_dolce.score)
             if q_do > q_cv + 1.5:
                 winner, loser = res_dolce, res_cv
-                win_tag = f"Dolce {q_do:.0f}分 > CV {q_cv:.0f}分"
+                win_tag = f"Dolce {q_do:.0f}分 胜出 (CV {q_cv:.0f}分)"
                 if not winner.bar_bboxes and res_cv.bar_bboxes:
                     winner.bar_bboxes = list(res_cv.bar_bboxes)
             else:
                 winner, loser = res_cv, res_dolce
-                win_tag = f"CV {q_cv:.0f}分 > Dolce {q_do:.0f}分"
+                win_tag = f"CV {q_cv:.0f}分 胜出 (Dolce {q_do:.0f}分)"
             # 双引擎逐小节交叉自愈：若主引擎仍有少量超拍/欠拍残缺小节而副引擎该小节严丝合缝，自动单节修补！
             try:
                 healed_sc, healed_txt, n_healed = _heal_bars_from_secondary(winner.score, loser.score)
                 if n_healed > 0 and healed_txt:
                     winner.score = healed_sc
                     winner.text = healed_txt
+                    winner.warnings = list(healed_sc.warnings)
                     win_tag += f"｜交叉自愈 {n_healed} 小节"
             except Exception:
                 pass
@@ -1236,7 +1303,8 @@ def import_file(path: str, mode: str = "auto", pages: str = "all",
         raise ValueError(f"找不到文件：{path}")
     k = file_kind(path)
     if k == "jianpu":
-        text = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8-sig") as f:
+            text = f.read()
         sc = jianpu.parse(text)
         if not sc.notes:
             raise ValueError("简谱文件中没有解析出任何音符")

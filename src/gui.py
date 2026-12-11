@@ -167,6 +167,7 @@ class App:
         self._text_job: str | None = None
         self._listen_job: str | None = None
         self._cursor_job: str | None = None
+        self._poll_job: str | None = None
         self.sel_note: jianpu.Note | None = None
         self.sel_lh_auto: tuple[int, int, float, float, list[int]] | None = None
         self.sel_lyric_note: jianpu.Note | None = None
@@ -188,12 +189,17 @@ class App:
         self._img_win: tk.Toplevel | None = None
         self._img_win_ctrl: dict | None = None
         self._img_photo: tk.PhotoImage | None = None
+        self._src_preview_dir: str | None = None
+        self._img_refine_seq: int = 0
         self._inline_lyr_widget: tk.Widget | None = None
         self._full_preview_win: tk.Toplevel | None = None
         self._full_preview_state: dict | None = None
         self._full_preview_dir: str | None = None
         self._full_preview_job: str | None = None
-        self._bar_clipboard: tuple[str, list[tuple[float, float, list[int]]]] | None = None
+        self._full_preview_seq: int = 0
+        self._bar_clipboard: tuple[str, list[tuple[float, jianpu.Note]]] | None = None
+        self._canvas_dirty: dict[str, bool] = {"pure": True, "accomp": True}
+        self._chord_pool_cache: tuple[str, list[str]] | None = None
         self.view_score: jianpu.Score | None = None
         self._suppress_edit = False
         self._suppress_chord_edit = False
@@ -212,7 +218,7 @@ class App:
         self.backend_label.configure(text="离线 · 内置 Python 3.11 · numpy")
         self._log("就绪。" + self._backend_line())
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.after(100, self._poll)
+        self._poll_job = self.root.after(100, self._poll)
 
     def _on_close(self) -> None:
         if self._dirty and (self.view_score or self.score) is not None:
@@ -227,23 +233,26 @@ class App:
                 if not self.save_project(save_as=False):
                     return
         self._cancel_jobs()
-        try:
-            self._stop_preview(silent=True)
-            self.audio_preview.close()
-            self.preview.close()
-        except Exception:
-            pass
-        try:
-            self.stop(silent=True)
-        except Exception:
-            pass
-        if self._full_preview_dir and os.path.isdir(self._full_preview_dir):
-            shutil.rmtree(self._full_preview_dir, ignore_errors=True)
-            self._full_preview_dir = None
+        for fn in (
+            lambda: self._stop_preview(silent=True),
+            self.audio_preview.close,
+            self.preview.close,
+            lambda: self.stop(silent=True),
+        ):
+            try:
+                fn()
+            except Exception:
+                pass
+        for d_attr in ("_full_preview_dir", "_src_preview_dir"):
+            d_path = getattr(self, d_attr, None)
+            if d_path and os.path.isdir(d_path):
+                shutil.rmtree(d_path, ignore_errors=True)
+                setattr(self, d_attr, None)
         self.root.destroy()
 
     def _cancel_jobs(self) -> None:
-        for attr in ("_preview_job", "_text_job", "_listen_job", "_cursor_job", "_full_preview_job"):
+        for attr in ("_preview_job", "_text_job", "_listen_job", "_cursor_job",
+                     "_full_preview_job", "_poll_job"):
             jid = getattr(self, attr, None)
             if jid:
                 try:
@@ -251,6 +260,59 @@ class App:
                 except tk.TclError:
                     pass
                 setattr(self, attr, None)
+
+    def _close_source_image_window(self) -> None:
+        if self._img_win is not None:
+            try:
+                if self._img_win.winfo_exists():
+                    self._img_win.destroy()
+            except tk.TclError:
+                pass
+        self._img_win = None
+        self._img_win_ctrl = None
+        self._img_photo = None
+
+    def _reset_session_state(self, *, clear_source_img: bool = True,
+                             clear_undo: bool = True) -> None:
+        """统一重置切换曲谱/载入项目/新建/重置时的全部会话与输出状态，防止残留串曲。"""
+        for attr in ("_preview_job", "_text_job", "_listen_job"):
+            jid = getattr(self, attr, None)
+            if jid:
+                try:
+                    self.root.after_cancel(jid)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        self._stop_preview(silent=True)
+        self.stop(silent=True)
+        self._close_inline_lyric_editor()
+        if clear_source_img:
+            self._close_source_image_window()
+            self.source_image_path = ""
+            self.source_pages = []
+            self.bar_bboxes = []
+            self.btn_src_img.configure(state="disabled")
+            self.btn_src_img_pure.configure(state="disabled")
+        self.current = None
+        self.btn_play.configure(state="disabled")
+        self.file_label.configure(text="尚未生成")
+        self._set_readonly_text(self.analysis, "")
+        self.arranged_lh_notes = []
+        self._regen_count = 0
+        self.sel_note = None
+        self.sel_lh_auto = None
+        self.sel_lyric_note = None
+        self.sel_target = "note"
+        self.sel_verse = 1
+        self.sel_voice = "RH"
+        self.sel_bar = 0
+        self.sel_beat_in_bar = 0.0
+        self.start_bar_var.set(1)
+        self._chord_pool_cache = None
+        self._canvas_dirty = {"pure": True, "accomp": True}
+        if clear_undo:
+            self._undo_stack.clear()
+            self._redo_stack.clear()
 
     # ------------------------------------------------------------ 外观
 
@@ -575,7 +637,6 @@ class App:
                                          foreground="#2f6f52", font=FONT_UI_S)
         self.pure_note_label.pack(side="left")
         ttk.Label(r1, text="音高:", font=FONT_UI_S, foreground="#5b6570").pack(side="left", padx=(2, 2))
-        self.pure_pitch_buttons: dict[int, ttk.Button] = {}
         self.pure_note_buttons: list[ttk.Button] = []
         for text, act, w in PITCH_STEP_BUTTONS:
             b = ttk.Button(r1, text=text, style="Small.TButton", width=w,
@@ -747,7 +808,6 @@ class App:
                    command=self.undo_score).pack(side="left", padx=(6, 0))
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
         ttk.Label(bar, text="左手伴奏移动", font=FONT_UI_S, foreground="#2c5f8a").pack(side="left")
-        self.shift_scope_var = tk.StringVar(value="左手")
         ttk.Button(bar, text="↓8度", style="Small.TButton", width=4,
                    command=lambda: self.transpose_all(-12, "lh")).pack(side="left", padx=(4, 0))
         ttk.Button(bar, text="↑8度", style="Small.TButton", width=4,
@@ -836,7 +896,6 @@ class App:
                                     foreground="#2c5f8a", font=FONT_UI_S)
         self.note_label.pack(side="left")
         ttk.Label(r1, text="左手音高:", font=FONT_UI_S, foreground="#5b6570").pack(side="left", padx=(2, 2))
-        self.pitch_buttons: dict[int, ttk.Button] = {}
         self.note_buttons: list[ttk.Button] = []
         for text, act, w in PITCH_STEP_BUTTONS:
             b = ttk.Button(r1, text=text, style="Small.TButton", width=w,
@@ -922,9 +981,6 @@ class App:
         step = -1 if event.delta > 0 else 1
         cvs.yview_scroll(step, "units")
 
-    def _on_notation_wheel(self, event: tk.Event) -> None:
-        self._on_canvas_wheel(self.notation.canvas, event)
-
     def _build_text_tab(self, tab: ttk.Frame) -> None:
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(1, weight=1)
@@ -960,7 +1016,6 @@ class App:
                   lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>",
                     lambda e: canvas.itemconfigure(win, width=e.width))
-        self._side_canvas = canvas
 
         def wheel(event: tk.Event) -> None:
             if isinstance(event.widget, (tk.Text, ttk.Entry, ttk.Combobox, ttk.Spinbox)):
@@ -1150,9 +1205,39 @@ class App:
         self.root.bind("<Control-O>", lambda _e: self.open_project_dialog())
         self.root.bind("<Control-s>", lambda _e: self.save_project())
         self.root.bind("<Control-S>", lambda _e: self.save_project(save_as=True))
+        self.root.bind("<Control-z>", lambda e: self._on_global_undo_redo(e, False))
+        self.root.bind("<Control-Z>", lambda e: self._on_global_undo_redo(e, False))
+        self.root.bind("<Control-y>", lambda e: self._on_global_undo_redo(e, True))
+        self.root.bind("<Control-Y>", lambda e: self._on_global_undo_redo(e, True))
         # 全局上下左右方向键：只要当前焦点不在文本输入框/下拉框内，直接驱动谱面四向移动选中！
         for key_sym, direction in (("Up", "up"), ("Down", "down"), ("Left", "left"), ("Right", "right")):
             self.root.bind(f"<{key_sym}>", lambda e, d=direction: self._on_global_arrow(e, d))
+
+    def _on_global_undo_redo(self, event: tk.Event, is_redo: bool) -> str | None:
+        w = event.widget
+        if w is not None:
+            if w.winfo_class() in ("Entry", "TEntry", "Text", "TCombobox", "Combobox", "Spinbox", "TSpinbox"):
+                return None
+            if w.winfo_toplevel() is not self.root:
+                return None
+            if w in (self.pure_notation.canvas, self.notation.canvas):
+                return None
+        if self._active_tab_kind() not in ("pure", "accomp"):
+            return None
+        if is_redo:
+            self.redo_score()
+        else:
+            self.undo_score()
+        return "break"
+
+    def _flush_pending_text(self) -> None:
+        if self._text_job:
+            try:
+                self.root.after_cancel(self._text_job)
+            except tk.TclError:
+                pass
+            self._text_job = None
+            self._on_text_sync()
 
     # ------------------------------------------------------------ 小工具
 
@@ -1193,6 +1278,11 @@ class App:
     def _log(self, msg: str) -> None:
         self.log.configure(state="normal")
         self.log.insert("end", msg.rstrip() + "\n")
+        try:
+            if int(self.log.index("end-1c").split(".")[0]) > 500:
+                self.log.delete("1.0", "100.0")
+        except (tk.TclError, ValueError):
+            pass
         self.log.see("end")
         self.log.configure(state="disabled")
         _write_log(msg)
@@ -1240,6 +1330,9 @@ class App:
         self._refresh_preview()
 
     def _load_example(self) -> None:
+        if self.busy:
+            messagebox.showinfo("正在忙", "请等当前识别或渲染任务完成。")
+            return
         names = self._example_names()
         if not names:
             return
@@ -1249,32 +1342,16 @@ class App:
         self.example_var.set(name)
         path = os.path.join(EXAMPLES, name)
         try:
-            text = open(path, encoding="utf-8").read()
+            with open(path, encoding="utf-8-sig") as f:
+                text = f.read()
         except OSError as e:
             self._log(f"读取示例失败：{e}")
             return
-        self._stop_preview(silent=True)
-        self.stop(silent=True)
+        self._reset_session_state(clear_source_img=True, clear_undo=True)
         self.current_text_path = path
         self.current_project_path = None
         self._dirty = False
-        self.source_image_path = ""
-        self.source_pages = []
-        self.bar_bboxes = []
-        self.btn_src_img.configure(state="disabled")
-        self.btn_src_img_pure.configure(state="disabled")
         self.append_mode_var.set(False)
-        self._regen_count = 0
-        self.sel_note = None
-        self.sel_lh_auto = None
-        self.sel_lyric_note = None
-        self.sel_target = "note"
-        self.sel_verse = 1
-        self.sel_voice = "RH"
-        self.sel_bar = 0
-        self.start_bar_var.set(1)
-        self._undo_stack.clear()
-        self._redo_stack.clear()
         self._set_editor(text)
         self._log(f"载入示例：{name}")
         self.arrange_now(quiet=True)
@@ -1293,7 +1370,8 @@ class App:
         if not os.path.exists(RECENT_PROJECTS_PATH):
             return []
         try:
-            data = json.loads(open(RECENT_PROJECTS_PATH, encoding="utf-8").read())
+            with open(RECENT_PROJECTS_PATH, encoding="utf-8") as f:
+                data = json.load(f)
             if isinstance(data, list):
                 return [x for x in data if isinstance(x, dict) and os.path.exists(str(x.get("path") or ""))]
         except Exception:
@@ -1317,6 +1395,7 @@ class App:
             pass
 
     def _build_project_payload(self) -> dict:
+        self._flush_pending_text()
         score = self.view_score or self.score
         if score is not None and self._active_tab_kind() != "text":
             self._sync_text_from_score(score)
@@ -1353,6 +1432,7 @@ class App:
 
     def save_project(self, save_as: bool = False) -> bool:
         """把当前乐谱（含音符、歌词、和弦、手工左手、编排参数与原图对照信息）保存为 .h2bproj 项目文件。"""
+        self._flush_pending_text()
         score = self.view_score or self.score
         if score is None:
             messagebox.showinfo("提示", "当前没有可保存的乐谱。")
@@ -1387,19 +1467,22 @@ class App:
 
     def load_project(self, path: str) -> bool:
         """打开已保存的 .h2bproj 乐谱项目并完整恢复原谱、歌词、和弦、伴奏设置与原图框选信息。"""
+        if self.busy:
+            messagebox.showinfo("正在忙", "请等当前识别或渲染任务完成。")
+            return False
         if not path or not os.path.exists(path):
             messagebox.showerror("打开失败", f"找不到项目文件：{path}")
             return False
         try:
-            data = json.loads(open(path, encoding="utf-8").read())
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
             text = str(data.get("score_text") or "")
             sc = jianpu.parse(text)
         except Exception as e:
             messagebox.showerror("项目损坏或无法读取", f"读取项目失败：{e}")
             return False
 
-        self._stop_preview(silent=True)
-        self.stop(silent=True)
+        self._reset_session_state(clear_source_img=True, clear_undo=True)
         self.current_project_path = os.path.abspath(path)
         self.current_text_path = None
         self._dirty = False
@@ -1441,35 +1524,42 @@ class App:
 
         self.score = sc
         self.view_score = sc
-        self.sel_note = None
-        self.sel_lh_auto = None
-        self.sel_lyric_note = None
-        self.sel_target = "note"
-        self.sel_voice = "RH"
         self.sel_bar = max(0, min(max(0, arrange.bar_count(sc) - 1), int(st.get("sel_bar") or 0)))
         self.sel_verse = max(1, int(st.get("sel_verse") or 1))
         self.start_bar_var.set(self.sel_bar + 1)
-        self._undo_stack.clear()
-        self._redo_stack.clear()
         self._set_editor(text)
 
         h_raw = data.get("harmony") or []
         bars = arrange.bar_count(sc)
-        if h_raw:
+        has_pitched = any(n.voice != "LH" and n.pitches for n in sc.notes)
+        if h_raw and has_pitched:
             try:
                 self.harmony = arrange.harmony_from_raw(h_raw, bars)
                 self.arrange_engine = str(data.get("arrange_engine") or "已保存和弦")
             except Exception:
-                self.harmony = arrange.assign_chords(sc) if sc.notes else None
+                self.harmony = arrange.assign_chords(sc)
+                self.arrange_engine = "Viterbi 自动"
         else:
-            self.harmony = arrange.assign_chords(sc) if sc.notes else None
+            self.harmony = arrange.assign_chords(sc) if has_pitched else None
+            self.arrange_engine = "Viterbi 自动" if self.harmony else ""
         self.arranged_source = text.strip()
         self._fill_chord_editor()
+        if self.harmony:
+            self.arrange_status.configure(
+                text=f"{len(self.harmony)} 小节 · {self.arrange_engine} · {sc.key} 调 {sc.meter[0]}/{sc.meter[1]}",
+                foreground="#2f6f52",
+            )
+        else:
+            self.arrange_status.configure(text="空白乐谱（录入音符后生成伴奏）", foreground="#7a838c")
+            self.preview_label.configure(text="编排预览：—")
         self.btn_gen.configure(state="normal" if (self.harmony and not self.busy) else "disabled")
         self.btn_midi.configure(state="normal" if self.harmony else "disabled")
-        self._refresh_preview(redraw_notation=True, trigger_listen=False)
-        self._update_note_tools()
         self.left_nb.select(self.tab_pure)
+        if self.harmony:
+            self._refresh_preview(redraw_notation=True, trigger_listen=False)
+        else:
+            self._refresh_notation()
+        self._update_note_tools()
         self._record_recent_project(path, sc.title, bars)
         self._update_window_title()
         self.status.configure(text=f"已打开项目「{sc.title}」（{bars} 小节），可继续修改")
@@ -1502,7 +1592,8 @@ class App:
                 title = os.path.splitext(fn)[0]
                 bars = 0
                 try:
-                    d = json.loads(open(p, encoding="utf-8").read())
+                    with open(p, encoding="utf-8") as f:
+                        d = json.load(f)
                     title = str(d.get("title") or title)
                     bars = int(d.get("bars") or 0)
                 except Exception:
@@ -1661,6 +1752,7 @@ class App:
 
     def _apply_import_result(self, res: importer.ImportResult,
                              save_path: str | None = None) -> None:
+        self._reset_session_state(clear_source_img=True, clear_undo=True)
         self.current_text_path = save_path
         self.current_project_path = None
         self._dirty = False
@@ -1671,17 +1763,6 @@ class App:
         self.btn_src_img.configure(state=img_state)
         self.btn_src_img_pure.configure(state=img_state)
         self.append_mode_var.set(False)
-        self._regen_count = 0
-        self.sel_note = None
-        self.sel_lh_auto = None
-        self.sel_lyric_note = None
-        self.sel_target = "note"
-        self.sel_verse = 1
-        self.sel_voice = "RH"
-        self.sel_bar = 0
-        self.start_bar_var.set(1)
-        self._undo_stack.clear()
-        self._redo_stack.clear()
         self._set_editor(res.text)
         self._log(res.summary)
         for w in res.warnings[:6]:
@@ -1703,6 +1784,9 @@ class App:
                         meter: tuple[int, int] | None = None, tempo: int | None = None,
                         bars: int = 4, interactive: bool = True) -> None:
         """从零新建一份空白纯简谱，支持直接手打全篇简谱与专业音乐符号。"""
+        if self.busy:
+            messagebox.showinfo("正在忙", "请等当前识别或渲染任务完成。")
+            return
         if interactive and title is None:
             dlg = tk.Toplevel(self.root)
             dlg.title("新建空白简谱（从零手打）")
@@ -1770,19 +1854,10 @@ class App:
         bars = max(1, int(bars))
         bl = meter[0] * 4.0 / max(meter[1], 1)
 
-        self._stop_preview(silent=True)
-        self.stop(silent=True)
+        self._reset_session_state(clear_source_img=True, clear_undo=True)
         self.current_text_path = None
         self.current_project_path = None
         self._dirty = False
-        self.source_image_path = ""
-        self.source_pages = []
-        self.bar_bboxes = []
-        self.btn_src_img.configure(state="disabled")
-        self.btn_src_img_pure.configure(state="disabled")
-        self._undo_stack.clear()
-        self._redo_stack.clear()
-        self._regen_count = 0
 
         sc = jianpu.Score(
             title=title, tempo=tempo, meter=meter, key=key, octave=5,
@@ -1792,18 +1867,8 @@ class App:
         self.score = sc
         self.view_score = sc
         self.harmony = None
-        self.arranged_lh_notes = []
-        self.sel_note = None
-        self.sel_lh_auto = None
-        self.sel_lyric_note = None
-        self.sel_target = "note"
-        self.sel_verse = 1
-        self.sel_voice = "RH"
-        self.sel_bar = 0
-        self.sel_beat_in_bar = 0.0
         self.input_dur = 1.0
         self.append_mode_var.set(True)
-        self.start_bar_var.set(1)
         self._sync_text_from_score(sc)
         self._set_chord_text("")
         self.arrange_status.configure(text="手打原谱中（录完后点下方『生成/重新生成伴奏』）", foreground="#2f6f52")
@@ -1815,12 +1880,16 @@ class App:
         self.view_mode = "jianpu"
         self._refresh_notation()
         self._update_note_tools()
+        self._update_window_title()
         self.pure_notation.canvas.focus_set()
         self._log(f"已新建空白简谱「{title}」（1={key} {meter[0]}/{meter[1]} ♩={tempo}），已开启『手打连输』，直接按 1-7 / 0 录谱！")
 
     def regenerate_accompaniment(self, keep_custom_lh: bool = False,
                                  switch_tab: bool = True) -> bool:
         """重新生成伴奏（严格保证：绝不改动用户纯简谱原旋律的任意一个音符、时值、专业符号或小节线）。"""
+        if self.busy:
+            messagebox.showinfo("正在忙", "请等当前识别或渲染任务完成。")
+            return False
         score = self.view_score or self.score
         if score is None:
             messagebox.showinfo("提示", "请先上传乐谱或手打录入简谱。")
@@ -1832,6 +1901,13 @@ class App:
 
         # 铁律校验：记录生成前的纯旋律指纹，生成结束后断言 100% 字节级一致
         melody_before = jianpu.melody_fingerprint(score)
+        snap_notes = copy.deepcopy(score.notes)
+        snap_lh_bars = set(score.lh_custom_bars)
+        snap_chords_raw = copy.deepcopy(score.chords_raw)
+        snap_seed = self.seed_var.get()
+        snap_regen = self._regen_count
+        snap_sel_note = self.sel_note
+
         self._push_undo()
         self._stop_preview(silent=True)
 
@@ -1853,6 +1929,14 @@ class App:
             mode, _ = arrange.detect_mode(score)
             engine = "Viterbi 智能伴奏（小调）" if mode == "minor" else "Viterbi 智能伴奏"
         except Exception as e:                       # noqa: BLE001
+            score.notes = snap_notes
+            score.lh_custom_bars = snap_lh_bars
+            score.chords_raw = snap_chords_raw
+            self.seed_var.set(snap_seed)
+            self._regen_count = snap_regen
+            self.sel_note = snap_sel_note
+            if self._undo_stack:
+                self._undo_stack.pop()
             messagebox.showerror("伴奏生成失败", str(e))
             return False
 
@@ -1861,6 +1945,7 @@ class App:
         if melody_after != melody_before:
             raise AssertionError("内部保护触发：伴奏生成意外修改了原谱旋律！")
 
+        self._dirty = True
         self.score = score
         self.view_score = score
         self.harmony = harmony
@@ -1876,6 +1961,7 @@ class App:
         self.btn_midi.configure(state="normal")
         self._refresh_preview(redraw_notation=True, trigger_listen=False)
         self._update_note_tools()
+        self._update_window_title()
         if switch_tab:
             self.left_nb.select(self.tab_accomp)
         seed_now = self._safe_int(self.seed_var, 0, 0, 9999)
@@ -1886,20 +1972,16 @@ class App:
         self.status.configure(text=f"伴奏已生成（种子={seed_now}｜原谱 100% 受保护）")
         return True
 
-    def save_file(self) -> None:
-        if self.current_text_path and os.path.exists(self.current_text_path):
-            self._write(self.current_text_path)
-        else:
-            self.save_file_as()
-
     def save_file_as(self) -> None:
+        self._flush_pending_text()
         path = filedialog.asksaveasfilename(
-            title="保存简谱", initialdir=EXAMPLES, defaultextension=".txt",
+            title="导出简谱纯文本", initialdir=EXAMPLES, defaultextension=".txt",
             filetypes=[("简谱文本", "*.txt")])
         if path:
             self._write(path)
 
     def _write(self, path: str) -> None:
+        self._flush_pending_text()
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(self._get_text(self.editor))
@@ -1932,16 +2014,22 @@ class App:
         self._redo_stack.clear()
 
     def _restore_snapshot(self, snap: tuple[str, list[list[str]] | None]) -> None:
+        self._stop_preview(silent=True)
         text, h_raw = snap
         self._set_editor(text)
         score = jianpu.parse(text)
+        self._dirty = True
         self.score = score
         self.view_score = score
         self.sel_note = None
         self.sel_lh_auto = None
         self.sel_lyric_note = None
+        self._chord_pool_cache = None
         bars = arrange.bar_count(score)
-        if h_raw:
+        if not any(n.voice != "LH" and n.pitches for n in score.notes):
+            self.harmony = None
+            self.arranged_lh_notes = []
+        elif h_raw:
             try:
                 self.harmony = arrange.harmony_from_raw(h_raw, bars)
             except ValueError:
@@ -1950,8 +2038,14 @@ class App:
             self.harmony = arrange.assign_chords(score)
         self.arranged_source = text.strip()
         self._fill_chord_editor()
-        self._refresh_preview(redraw_notation=True, trigger_listen=False)
+        self.btn_gen.configure(state="normal" if (self.harmony and not self.busy) else "disabled")
+        self.btn_midi.configure(state="normal" if self.harmony else "disabled")
+        if self.harmony:
+            self._refresh_preview(redraw_notation=True, trigger_listen=False)
+        else:
+            self._refresh_notation()
         self._update_note_tools()
+        self._update_window_title()
 
     def undo_score(self) -> None:
         if not self._undo_stack:
@@ -2007,11 +2101,25 @@ class App:
             score = jianpu.parse(text)
         except Exception:
             return
+        self._dirty = True
+        self._stop_preview(silent=True)
+        self._chord_pool_cache = None
         if not score.notes:
+            self.score = None
             self.view_score = None
+            self.harmony = None
+            self.arranged_lh_notes = []
             self.sel_note = None
+            self.sel_lh_auto = None
+            self.sel_lyric_note = None
+            self._set_chord_text("")
+            self.btn_gen.configure(state="disabled")
+            self.btn_midi.configure(state="disabled")
+            self.arrange_status.configure(text="源码中尚无音符", foreground="#7a838c")
+            self.preview_label.configure(text="编排预览：—")
             self._update_note_tools()
-            self.notation.draw(None, None, self.view_mode, self.zoom)
+            self._refresh_notation(force_all=True)
+            self._update_window_title()
             return
 
         old_key = self.score.key if self.score else None
@@ -2022,6 +2130,7 @@ class App:
         self.view_score = score
         self.sel_note = None
         self.sel_lh_auto = None
+        self.sel_lyric_note = None
         self._update_note_tools()
 
         # 若谱面写了 @chords，或调性/小节数发生变化，则同步更新和声
@@ -2049,6 +2158,7 @@ class App:
                 self.arrange_status.configure(text=f"和弦有误：{e}", foreground="#b03a2e")
         self.arranged_source = text.strip()
         self._refresh_preview(redraw_notation=True, trigger_listen=False)
+        self._update_window_title()
 
     def _bar_spans(self, score: jianpu.Score | None = None) -> list[tuple[float, float, tuple[int, int]]]:
         sc = score or self.view_score or self.score
@@ -2064,20 +2174,69 @@ class App:
             return spans[-1]
         return (0.0, 4.0, (4, 4))
 
-    def _shift_bar_spans(self, score: jianpu.Score, bar: int, delta: float) -> None:
-        """在指定小节内增减时值后，同步顺移该小节末尾及所有后续小节线（绝不打乱后面的变拍小节）。"""
-        if not score.bar_spans or abs(delta) < 1e-6:
-            return
-        new_sp: list[tuple[float, float, tuple[int, int]]] = []
-        for idx, (lo, hi, bm) in enumerate(score.bar_spans):
-            if idx < bar:
-                new_sp.append((lo, hi, bm))
-            elif idx == bar:
-                new_sp.append((lo, round(max(lo + 0.25, hi + delta), 6), bm))
-            else:
-                new_sp.append((round(max(0.0, lo + delta), 6),
-                               round(max(0.25, hi + delta), 6), bm))
-        score.bar_spans = new_sp
+    def _clear_custom_lh_bar(self, score: jianpu.Score, bar: int) -> None:
+        """按变拍安全边界清除指定小节的手工左手音符并退出手工模式。"""
+        lo, hi, _bm = self._bar_bounds(bar, score)
+        score.notes = [
+            n for n in score.notes
+            if not (n.voice == "LH" and lo - 1e-5 <= n.start < hi - 1e-5)
+        ]
+        score.lh_custom_bars.discard(bar)
+        if not score.lh_custom_bars and not any(n.voice == "LH" and n.pitches for n in score.notes):
+            score.notes = [n for n in score.notes if n.voice != "LH"]
+        if self.sel_note is not None and self.sel_note not in score.notes:
+            self.sel_note = None
+
+    @staticmethod
+    def _pack_lh_notes_in_bar(lh_bar: list[jianpu.Note], lo: float, hi: float) -> float:
+        """把本小节左手音符顺序排入 [lo, hi)，保证绝不重叠（防止 jianpu.dumps 静默丢音）且不越界到下节。"""
+        if not lh_bar:
+            return 0.0
+        bar_cap = max(0.0625, round(hi - lo, 6))
+        raw_tot = round(sum(max(0.0625, float(m.dur)) for m in lh_bar), 6)
+        if raw_tot <= bar_cap + 1e-5:
+            cur = 0.0
+            for m in lh_bar:
+                m.start = round(lo + cur, 6)
+                cur = round(cur + float(m.dur), 6)
+            return raw_tot
+
+        # 左手超拍：按 1/16 拍（64分音符）网格等比压回本小节内，杜绝重叠丢音与串节
+        unit = 0.0625
+        total_units = max(len(lh_bar), int(round(bar_cap / unit)))
+        if len(lh_bar) <= total_units:
+            scale = total_units / max(raw_tot, 1e-6)
+            exact = [max(0.0625, float(m.dur)) * scale for m in lh_bar]
+            units = [max(1, int(x)) for x in exact]
+            diff = total_units - sum(units)
+            if diff > 0:
+                order = sorted(range(len(lh_bar)), key=lambda i: exact[i] - int(exact[i]), reverse=True)
+                for i in order[:diff]:
+                    units[i] += 1
+            elif diff < 0:
+                order = sorted(range(len(lh_bar)), key=lambda i: units[i], reverse=True)
+                rem = -diff
+                while rem > 0:
+                    changed = False
+                    for i in order:
+                        if units[i] > 1 and rem > 0:
+                            units[i] -= 1
+                            rem -= 1
+                            changed = True
+                    if not changed:
+                        break
+            cur = 0.0
+            for m, u in zip(lh_bar, units):
+                d = round(u * unit, 6)
+                m.start = round(lo + cur, 6)
+                m.dur = d
+                cur = round(cur + d, 6)
+        else:
+            step = round(bar_cap / len(lh_bar), 6)
+            for idx, m in enumerate(lh_bar):
+                m.start = round(lo + idx * step, 6)
+                m.dur = step
+        return raw_tot
 
     def _repack_bar(self, score: jianpu.Score, bar_idx: int, voice: str = "RH") -> tuple[float, float]:
         """严锁小节边界重排：仅重排第 bar_idx 小节内指定声部音符，绝不把音符推入下一小节或从下一小节拉回！
@@ -2098,16 +2257,7 @@ class App:
                 (m for m in score.notes if m.voice == "LH" and lo - 1e-5 <= m.start < hi - 1e-5),
                 key=lambda m: (m.start, m.dur),
             )
-            # 小节拍数按小节线裁剪统计：跨小节延音的续音段属于下一小节，不能算进本小节
-            lh_fill = notation.bar_fill_beats(score, spans, len(spans), is_lh=True)
-            tot = round(lh_fill[b] if b < len(lh_fill) else 0.0, 6)
-            bar_cap = max(0.0625, hi - lo)
-            if lh_bar:
-                cur = 0.0
-                scale = (bar_cap - 0.01) / max(tot, 1e-6) if tot > bar_cap - 1e-4 else 1.0
-                for m in lh_bar:
-                    m.start = round(lo + cur * scale, 6)
-                    cur = round(cur + float(m.dur), 6)
+            tot = self._pack_lh_notes_in_bar(lh_bar, lo, hi)
             score.notes.sort(key=lambda m: (m.voice, m.start, m.dur))
             return tot, expected_bl
 
@@ -2164,6 +2314,14 @@ class App:
             for m in score.notes:
                 if orig_bar.get(id(m), -1) > b:
                     m.start = round(max(0.0, m.start + delta), 6)
+            if delta < 0:
+                # 本小节变短时，同步收拢本小节的手工左手，防止尾音落到下一小节
+                bar_lh = sorted(
+                    (m for m in score.notes if m.voice == "LH" and orig_bar.get(id(m), -1) == b),
+                    key=lambda m: (m.start, m.dur),
+                )
+                if bar_lh:
+                    self._pack_lh_notes_in_bar(bar_lh, lo, new_hi)
             if score.sections:
                 score.sections = [
                     (round(max(0.0, sb + delta), 6) if sb >= hi - 1e-5 else sb, sn)
@@ -2172,43 +2330,53 @@ class App:
         score.notes.sort(key=lambda m: (m.voice, m.start, m.dur))
         return actual_len, expected_bl
 
-    def _refresh_notation(self) -> None:
+    def _refresh_notation(self, force_all: bool = False) -> None:
         self._close_inline_lyric_editor()
+        self._canvas_dirty["pure"] = True
+        self._canvas_dirty["accomp"] = True
         score = self.view_score or self.score
         if score is None:
             self.pure_notation.draw(None, None, self.view_mode, self.zoom, pure_melody=True)
             self.notation.draw(None, None, self.view_mode, self.zoom)
+            self._canvas_dirty["pure"] = False
+            self._canvas_dirty["accomp"] = False
             return
         bars = arrange.bar_count(score)
         if self.sel_bar >= bars:
             self.sel_bar = max(0, bars - 1)
+        tab = self._active_tab_kind()
 
         # ① 纯原谱画布：绝对不画和弦、不画左手伴奏，只显示用户原简谱、对齐歌词与专业符号
-        rh_sel = self.sel_note if (self.sel_note is not None and self.sel_note.voice != "LH") else self.sel_lyric_note
-        self.pure_notation.draw(
-            score, [], self.view_mode, self.zoom,
-            selected=rh_sel, selected_bar=self.sel_bar, pure_melody=True,
-            active_verse=self.sel_verse, sel_target=self.sel_target,
-        )
+        if force_all or tab == "pure":
+            rh_sel = self.sel_note if (self.sel_note is not None and self.sel_note.voice != "LH") else self.sel_lyric_note
+            self.pure_notation.draw(
+                score, [], self.view_mode, self.zoom,
+                selected=rh_sel, selected_bar=self.sel_bar, pure_melody=True,
+                active_verse=self.sel_verse, sel_target=self.sel_target,
+            )
+            self._canvas_dirty["pure"] = False
 
         # ② 伴奏编排画布：完整双行（上方受保护原谱与对齐歌词 + 下方实谱/手工左手与和弦）
-        if not score.notes:
-            self.notation.draw(score, [], self.view_mode, self.zoom, selected_bar=self.sel_bar,
-                               active_verse=self.sel_verse, sel_target=self.sel_target)
-        else:
-            harmony = self.harmony if (self.harmony and len(self.harmony) == bars) else None
-            if harmony is None:
-                try:
-                    harmony = arrange.assign_chords(score)
-                except Exception:
-                    harmony = []
-            sel_lh = (self.sel_lh_auto[0], self.sel_lh_auto[1]) if self.sel_lh_auto else None
-            lh_sel = self.sel_note if (self.sel_note is not None and self.sel_note.voice == "LH") else self.sel_lyric_note
-            auto_lh = self.arranged_lh_notes if self.show_full_lh_var.get() else None
-            self.notation.draw(score, harmony, self.view_mode, self.zoom,
-                               selected=lh_sel, selected_bar=self.sel_bar,
-                               selected_lh=sel_lh, auto_lh_notes=auto_lh,
-                               active_verse=self.sel_verse, sel_target=self.sel_target)
+        if force_all or tab == "accomp":
+            if not score.notes:
+                self.notation.draw(score, [], self.view_mode, self.zoom, selected_bar=self.sel_bar,
+                                   active_verse=self.sel_verse, sel_target=self.sel_target)
+            else:
+                harmony = self.harmony if (self.harmony and len(self.harmony) == bars) else None
+                if harmony is None:
+                    try:
+                        harmony = arrange.assign_chords(score)
+                    except Exception:
+                        harmony = []
+                sel_lh = (self.sel_lh_auto[0], self.sel_lh_auto[1]) if self.sel_lh_auto else None
+                lh_sel = self.sel_note if (self.sel_note is not None and self.sel_note.voice == "LH") else self.sel_lyric_note
+                auto_lh = self.arranged_lh_notes if self.show_full_lh_var.get() else None
+                self.notation.draw(score, harmony, self.view_mode, self.zoom,
+                                   selected=lh_sel, selected_bar=self.sel_bar,
+                                   selected_lh=sel_lh, auto_lh_notes=auto_lh,
+                                   active_verse=self.sel_verse, sel_target=self.sel_target)
+            self._canvas_dirty["accomp"] = False
+
         self.start_spin.configure(to=max(1, bars))
         if self._safe_int(self.start_bar_var, 1) > bars:
             self.start_bar_var.set(bars)
@@ -2303,6 +2471,7 @@ class App:
         menu = tk.Menu(self.root, tearoff=0)
         if kind == "lyric" and payload is not None:
             note_obj, v_num = payload
+            self.sel_target = "lyric"
             self.sel_note = note_obj
             self.sel_lyric_note = note_obj
             self.sel_verse = int(v_num)
@@ -2457,9 +2626,8 @@ class App:
             spans = self._bar_spans(score)
             cur_bar = jianpu.bar_index_of(spans, self.sel_note.start)
             is_last_note = (self.sel_note is rh_notes[-1])
-            lo_b, hi_b, bm_b = spans[cur_bar]
+            lo_b, _hi_b, bm_b = spans[cur_bar]
             exp_b = bm_b[0] * 4.0 / max(bm_b[1], 1)
-            bar_rh = [m for m in rh_notes if jianpu.bar_index_of(spans, m.start) == cur_bar]
             rh_fill_all = notation.bar_fill_beats(score, spans, len(spans), is_lh=False)
             cur_sum = round(rh_fill_all[cur_bar] if cur_bar < len(rh_fill_all) else 0.0, 6)
             if is_last_note and cur_sum + dur > exp_b + 1e-4:
@@ -2476,18 +2644,47 @@ class App:
                 score.notes.append(new_n)
                 self._repack_bar(score, next_bar, "RH")
             else:
-                # 在已有小节内插入：仅排入当前小节，绝不把后续音符推入下一小节（超拍则爆红）
-                ins_start = round(self.sel_note.start + self.sel_note.dur - 1e-4, 6)
-                new_n = jianpu.Note(ins_start, dur, pitches, "RH")
+                # 在已有小节内紧跟选中音插入：按小节内顺序显式定位，避免跨小节延音把新音推到下节
+                bar_notes = sorted(
+                    (m for m in rh_notes if jianpu.bar_index_of(spans, m.start) == cur_bar),
+                    key=lambda m: (m.start, m.dur),
+                )
+                ref_i = bar_notes.index(self.sel_note) if self.sel_note in bar_notes else len(bar_notes) - 1
+                new_n = jianpu.Note(round(lo_b, 6), dur, pitches, "RH")
+                bar_notes.insert(ref_i + 1, new_n)
+                for idx_m, bm_n in enumerate(bar_notes):
+                    bm_n.start = round(lo_b + idx_m * 1e-4, 6)
                 score.notes.append(new_n)
                 self._repack_bar(score, cur_bar, "RH")
         elif rh_notes:
             spans = self._bar_spans(score)
-            last_bar = len(spans) - 1
-            ins_start = round(max(m.start + m.dur for m in rh_notes), 6)
-            new_n = jianpu.Note(ins_start, dur, pitches, "RH")
-            score.notes.append(new_n)
-            self._repack_bar(score, last_bar, "RH")
+            last_bar = jianpu.bar_index_of(spans, rh_notes[-1].start)
+            lo_b, _hi_b, bm_b = spans[last_bar]
+            exp_b = bm_b[0] * 4.0 / max(bm_b[1], 1)
+            rh_fill_all = notation.bar_fill_beats(score, spans, len(spans), is_lh=False)
+            cur_sum = round(rh_fill_all[last_bar] if last_bar < len(rh_fill_all) else 0.0, 6)
+            if cur_sum + dur > exp_b + 1e-4:
+                next_bar = last_bar + 1
+                if not score.bar_spans:
+                    score.bar_spans = list(spans)
+                if next_bar >= len(score.bar_spans):
+                    bl = score.meter[0] * 4.0 / max(score.meter[1], 1)
+                    last_end = score.bar_spans[-1][1]
+                    score.bar_spans.append((round(last_end, 6), round(last_end + bl, 6), score.meter))
+                new_n = jianpu.Note(round(score.bar_spans[next_bar][0], 6), dur, pitches, "RH")
+                score.notes.append(new_n)
+                self._repack_bar(score, next_bar, "RH")
+            else:
+                bar_notes = sorted(
+                    (m for m in rh_notes if jianpu.bar_index_of(spans, m.start) == last_bar),
+                    key=lambda m: (m.start, m.dur),
+                )
+                new_n = jianpu.Note(round(lo_b, 6), dur, pitches, "RH")
+                bar_notes.append(new_n)
+                for idx_m, bm_n in enumerate(bar_notes):
+                    bm_n.start = round(lo_b + idx_m * 1e-4, 6)
+                score.notes.append(new_n)
+                self._repack_bar(score, last_bar, "RH")
         else:
             lo, _hi, _bm = self._bar_bounds(self.sel_bar, score)
             ins_start = round(lo, 6)
@@ -2497,6 +2694,7 @@ class App:
 
         spans = self._bar_spans(score)
         self.sel_note = new_n
+        self.sel_lyric_note = new_n if new_n.pitches else None
         self.sel_target = "note"
         self.sel_bar = jianpu.bar_index_of(spans, new_n.start)
         self._after_mutation(score)
@@ -2586,23 +2784,37 @@ class App:
         self._after_mutation(score)
 
     def _toggle_triplet(self) -> None:
-        """为当前音符及后续 2 个音符设置/取消三连音 3(...)。"""
+        """为当前小节内当前音符及后续最多 2 个音符设置/取消三连音 3(...)（同步按 2/3 ↔ 3/2 换算实际时值）。"""
         score = self.view_score or self.score
         n = self.sel_note
         if score is None or n is None or n.voice == "LH":
             messagebox.showinfo("提示", "请先在『① 原谱编辑器』点选三连音起始音符。")
             return
-        rh = sorted((m for m in score.notes if m.voice != "LH"), key=lambda m: (m.start, m.dur))
-        if n not in rh:
+        spans = self._bar_spans(score)
+        b = jianpu.bar_index_of(spans, n.start)
+        lo, hi, _bm = spans[b]
+        bar_rh = sorted(
+            (m for m in score.notes if m.voice != "LH" and lo - 1e-5 <= m.start < hi - 1e-5),
+            key=lambda m: (m.start, m.dur),
+        )
+        if n not in bar_rh:
             return
-        idx = rh.index(n)
-        grp = rh[idx:idx + 3]
+        idx = bar_rh.index(n)
+        grp = bar_rh[idx:idx + 3]
         self._push_undo()
         turn_off = (n.tuplet == 3)
         for g in grp:
-            g.tuplet = 0 if turn_off else 3
+            if turn_off:
+                if g.tuplet == 3:
+                    g.dur = round(g.dur * 1.5, 6)
+                g.tuplet = 0
+            else:
+                if g.tuplet != 3:
+                    g.dur = round(g.dur * (2.0 / 3.0), 6)
+                g.tuplet = 3
+        self._repack_bar(score, b, "RH")
         self._after_mutation(score)
-        self._log("已取消三连音标记。" if turn_off else f"已为 {len(grp)} 个音符添加三连音标记 3(...)。")
+        self._log("已取消三连音标记。" if turn_off else f"已为 {len(grp)} 个音符添加三连音 3(...)。")
 
     def _edit_grace_dialog(self) -> None:
         """为当前原谱音符添加/清除倚音（如输入 `5` 或 `6 5`，留空清除）。"""
@@ -2652,9 +2864,15 @@ class App:
         b = max(0, self.sel_bar)
         self._push_undo()
         if st == "|":
-            score.bar_styles.pop(b, None)
+            if score.bar_styles.get(b) == "|:":
+                score.bar_styles.pop(b, None)
+            if score.bar_styles.get(b + 1) in (":|", "||", ":||:"):
+                score.bar_styles.pop(b + 1, None)
+        elif st == "|:":
+            score.bar_styles[b] = "|:"
         else:
-            score.bar_styles[b] = st
+            # `:|`、`||`、`:||:` 均属于第 b 小节的右侧小节线（索引 b + 1）
+            score.bar_styles[b + 1] = st
         self._after_mutation(score)
         self._log(f"已设置第 {b + 1} 小节线记号为 {st}。")
 
@@ -2701,11 +2919,15 @@ class App:
         )
         old_pitched_lyrics = [dict(m.lyrics) for m in old_bar_rh if m.pitches]
         # 原小节若有小节内起音、越过小节线的延音，其落在下一小节的续音段必须原样保留，
-        # 否则『改本节』会静默吃掉下一小节的连音尾巴（本节记号串只写小节线以内的时值段）。
-        carry_out = [
-            (round(m.start + m.dur - hi, 6), list(m.pitches))
-            for m in old_bar_rh if m.pitches and m.start + m.dur > hi + 1e-5
-        ]
+        # 否则『改本节』会静默吃掉下一小节的连音尾巴（末小节不生成越界续音）。
+        carry_out = (
+            [
+                (round(m.start + m.dur - hi, 6), list(m.pitches))
+                for m in old_bar_rh if m.pitches and m.start + m.dur > hi + 1e-5
+            ]
+            if b + 1 < len(spans)
+            else []
+        )
 
         kept = [
             m for m in score.notes
@@ -2959,6 +3181,7 @@ class App:
         menu = tk.Menu(self.root, tearoff=0)
         if kind == "lyric" and payload is not None:
             note_obj, v_num = payload
+            self.sel_target = "lyric"
             self.sel_lyric_note = note_obj
             self.sel_verse = int(v_num)
             spans = self._bar_spans()
@@ -3141,7 +3364,28 @@ class App:
                 messagebox.showerror("拍号有误", "请输入合法拍号，如 4/4、3/4、2/4、6/8。")
                 return
             self._push_undo()
+            old_meter = score.meter
             score.meter = (a, b)
+            new_bl = a * 4.0 / b
+            if score.bar_spans:
+                if not score.notes:
+                    n_b = len(score.bar_spans)
+                    score.bar_spans = [
+                        (round(i * new_bl, 6), round((i + 1) * new_bl, 6), (a, b))
+                        for i in range(n_b)
+                    ]
+                else:
+                    match_new = sum(
+                        1 for lo_s, hi_s, _ in score.bar_spans
+                        if abs((hi_s - lo_s) - new_bl) <= 0.05
+                    )
+                    if match_new >= max(1, len(score.bar_spans) // 2):
+                        score.bar_spans = [
+                            (lo_s, hi_s, (a, b) if bm_s == old_meter else bm_s)
+                            for lo_s, hi_s, bm_s in score.bar_spans
+                        ]
+                    else:
+                        score.bar_spans = []
             self.harmony = None
         elif field == "tempo":
             val = simpledialog.askinteger(
@@ -3188,18 +3432,10 @@ class App:
         old_dur = note.dur
         note.pitches = list(new_n.pitches)
         note.dur = new_n.dur
-        delta = new_n.dur - old_dur
-        if abs(delta) > 1e-6:
-            bl = self._bar_len()
-            b = max(0, int(note.start / max(bl, 1e-9)))
-            lo, hi = b * bl, (b + 1) * bl
-            for m in score.notes:
-                if m is note or m.voice != note.voice:
-                    continue
-                if note.voice == "LH" and not (lo - 1e-5 <= m.start < hi - 1e-5):
-                    continue
-                if m.start >= note.start + old_dur - 1e-5:
-                    m.start = round(max(0.0, m.start + delta), 6)
+        if abs(new_n.dur - old_dur) > 1e-6:
+            spans = self._bar_spans(score)
+            b = jianpu.bar_index_of(spans, note.start)
+            self._repack_bar(score, b, note.voice)
         self._after_mutation(score)
         if note.pitches:
             self.preview.play_note(note.pitches)
@@ -3254,6 +3490,8 @@ class App:
 
     def _split_bar_at_selection(self) -> None:
         """在当前选中音符前（或本小节中点）手动插入小节线 `|`，把 1 小节拆成 2 小节。"""
+        if not self._guard_rh_edit("插入小节线"):
+            return
         score = self.view_score or self.score
         if score is None:
             return
@@ -3282,12 +3520,22 @@ class App:
         }
         if b in score.lh_custom_bars:
             score.lh_custom_bars.add(b + 1)
+        if score.endings:
+            score.endings = {
+                (k + 1 if k > b else k): v for k, v in score.endings.items()
+            }
+        if score.bar_styles:
+            score.bar_styles = {
+                (k + 1 if k > b else k): v for k, v in score.bar_styles.items()
+            }
         self.sel_lh_auto = None
         self._after_mutation(score)
         self._log(f"已在第 {b + 1} 小节第 {cut - lo:g} 拍处插入小节线（拆为第 {b + 1}/{b + 2} 小节）。")
 
     def _merge_bar_next(self, bar: int | None = None) -> None:
         """删除当前小节右侧的小节线，把相邻两小节合并成一小节。"""
+        if not self._guard_rh_edit("合并小节"):
+            return
         score = self.view_score or self.score
         if score is None:
             return
@@ -3312,6 +3560,16 @@ class App:
             else:
                 new_lh.add(idx)
         score.lh_custom_bars = new_lh
+        if score.endings:
+            score.endings = {
+                (k - 1 if k > b + 1 else k): v
+                for k, v in score.endings.items() if k != b + 1
+            }
+        if score.bar_styles:
+            score.bar_styles = {
+                (k - 1 if k > b + 1 else k): v
+                for k, v in score.bar_styles.items() if k != b + 1
+            }
         self.sel_bar = b
         self.sel_lh_auto = None
         self._after_mutation(score)
@@ -3319,6 +3577,8 @@ class App:
 
     def _edit_bar_meter(self, bar: int | None = None) -> None:
         """修改指定小节的拍号（支持曲中临时变拍如 2/4、3/4、4/4、6/8）。"""
+        if not self._guard_rh_edit("修改拍号"):
+            return
         score = self.view_score or self.score
         if score is None:
             return
@@ -3360,6 +3620,8 @@ class App:
 
     def _rebar_by_meter(self) -> None:
         """清除自定义小节线，按主拍号重新均匀切分全部小节。"""
+        if not self._guard_rh_edit("重排小节线"):
+            return
         score = self.view_score or self.score
         if score is None:
             return
@@ -3371,7 +3633,7 @@ class App:
         self._log(f"已按主拍号 {score.meter[0]}/{score.meter[1]} 重排全部小节线。")
 
     def _copy_bar(self) -> None:
-        """复制当前小节（右手或左手）的音符到剪贴板。"""
+        """复制当前小节（右手或左手）的音符到剪贴板（保留完整专业符号与歌词）。"""
         score = self.view_score or self.score
         if score is None:
             return
@@ -3383,7 +3645,7 @@ class App:
         else:
             src = [n for n in score.notes
                    if ((n.voice == "LH") == is_lh) and lo - 1e-5 <= n.start < hi - 1e-5]
-        items = [(round(n.start - lo, 6), round(n.dur, 6), list(n.pitches))
+        items = [(round(n.start - lo, 6), copy.deepcopy(n))
                  for n in sorted(src, key=lambda m: (m.start, m.dur))]
         self._bar_clipboard = ("LH" if is_lh else "RH", items)
         self._log(f"已复制{'左手' if is_lh else '右手'}第 {b + 1} 小节（{len(items)} 个音符）。")
@@ -3397,6 +3659,8 @@ class App:
         voice, items = self._bar_clipboard
         if not items:
             return
+        if voice != "LH" and not self._guard_rh_edit("粘贴原谱小节"):
+            return
         b = self.sel_bar
         lo, hi, _bm = self._bar_bounds(b, score)
         self._push_undo()
@@ -3404,13 +3668,17 @@ class App:
             m for m in score.notes
             if not (((m.voice == "LH") == (voice == "LH")) and lo - 1e-5 <= m.start < hi - 1e-5)
         ]
-        pasted = [jianpu.Note(round(lo + rel_s, 6), dur, list(ps), voice)
-                  for rel_s, dur, ps in items]
+        pasted: list[jianpu.Note] = []
+        for idx_p, (_rel_s, tmpl) in enumerate(items):
+            nn = copy.deepcopy(tmpl)
+            nn.start = round(lo + idx_p * 1e-4, 6)
+            nn.voice = voice
+            pasted.append(nn)
         if voice == "LH":
             score.lh_custom_bars.add(b)
         kept.extend(pasted)
-        kept.sort(key=lambda m: (m.voice, m.start, m.dur))
         score.notes = kept
+        self._repack_bar(score, b, voice)
         self.sel_note = pasted[0] if pasted else None
         self.sel_voice = voice
         self.sel_lh_auto = None
@@ -3439,7 +3707,6 @@ class App:
                 try:
                     if not win.winfo_exists() or not win.winfo_ismapped():
                         return
-                    import ctypes
                     u32 = ctypes.windll.user32
                     hwnd = u32.GetParent(win.winfo_id()) or win.winfo_id()
                     if not hwnd:
@@ -3663,8 +3930,12 @@ class App:
                 return img_path
             ff = str(render.FFMPEG) if render.FFMPEG.exists() else None
             if ff:
-                os.makedirs(OUT_DIR, exist_ok=True)
-                tmp_png = os.path.join(OUT_DIR, f"_preview_src_{abs(hash(img_path)) & 0xFFFF:04x}.png")
+                if not self._src_preview_dir or not os.path.isdir(self._src_preview_dir):
+                    self._src_preview_dir = tempfile.mkdtemp(prefix="h2b_srcimg_")
+                key_h = f"{os.path.abspath(img_path)}|{os.path.getmtime(img_path) if os.path.exists(img_path) else 0}"
+                tmp_png = os.path.join(self._src_preview_dir, f"p_{abs(hash(key_h)) & 0xFFFFFFFF:08x}.png")
+                if os.path.exists(tmp_png):
+                    return tmp_png
                 try:
                     import subprocess
                     kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
@@ -3711,6 +3982,8 @@ class App:
 
         def _load_page(p_idx: int) -> None:
             p_idx = max(0, min(len(state["pages"]) - 1, p_idx))
+            if p_idx != state["page_idx"]:
+                state["crop_box"] = None
             state["page_idx"] = p_idx
             src_png = _ensure_png(state["pages"][p_idx])
             try:
@@ -3767,9 +4040,10 @@ class App:
             x1, y1 = cvs.canvasx(e.x), cvs.canvasy(e.y)
             if state["rect_id"] is not None:
                 try:
-                    cvs.delete(state["rect_id"])
+                    cvs.coords(state["rect_id"], x0, y0, x1, y1)
+                    return
                 except tk.TclError:
-                    pass
+                    state["rect_id"] = None
             state["rect_id"] = cvs.create_rectangle(
                 x0, y0, x1, y1, outline="#ff3b30", width=2.5, dash=(6, 3),
             )
@@ -3811,6 +4085,10 @@ class App:
             next_t = self._format_bar_tokens(sc_cur, b_idx + 1, "RH")[0] if b_idx + 1 < len(spans) else ""
             eng = REFINE_ENGINE_MAP.get(v_eng.get(), "auto")
             img_p = state["pages"][state["page_idx"]]
+            key_snap = sc_cur.key
+            oct_snap = sc_cur.octave
+            self._img_refine_seq += 1
+            req_seq = self._img_refine_seq
 
             btn_run_ref.configure(state="disabled")
             btn_apply_res.configure(state="disabled")
@@ -3819,12 +4097,12 @@ class App:
             def _bg() -> None:
                 try:
                     res = vlm_refine.refine_bar_region(
-                        img_p, box, meter=bm, key=sc_cur.key, octave=sc_cur.octave,
+                        img_p, box, meter=bm, key=key_snap, octave=oct_snap,
                         engine=eng, prev_tokens=prev_t, next_tokens=next_t,
                     )
-                    self.q.put(("bar_refine_done", b_idx, res))
+                    self.q.put(("bar_refine_done", req_seq, b_idx, res))
                 except Exception as ex:  # noqa: BLE001
-                    self.q.put(("bar_refine_error", b_idx, str(ex)))
+                    self.q.put(("bar_refine_error", req_seq, b_idx, str(ex)))
 
             threading.Thread(target=_bg, daemon=True).start()
 
@@ -3853,11 +4131,12 @@ class App:
             if sc_cur is None:
                 return
             spans = self._bar_spans(sc_cur)
+            rh_fill = notation.bar_fill_beats(sc_cur, spans, len(spans), is_lh=False)
             cur_b = max(0, self._safe_int(v_bar, 1) - 1)
             bad_bars = []
-            for bi, (lo_i, hi_i, bm_i) in enumerate(spans):
+            for bi, (_lo_i, _hi_i, bm_i) in enumerate(spans):
                 exp_i = bm_i[0] * 4.0 / max(bm_i[1], 1)
-                act_i = hi_i - lo_i
+                act_i = rh_fill[bi] if bi < len(rh_fill) else 0.0
                 if abs(act_i - exp_i) > 0.05 and not (bi == len(spans) - 1 and 0 < act_i <= exp_i + 0.04):
                     bad_bars.append(bi)
             if not bad_bars:
@@ -3867,8 +4146,8 @@ class App:
             pick_b = nxt_list[0] if nxt_list else bad_bars[0]
             _focus_bar(pick_b)
 
-        def _on_refine_done(b_idx: int, res: vlm_refine.BarRefineResult) -> None:
-            if not win.winfo_exists():
+        def _on_refine_done(req_seq: int, b_idx: int, res: vlm_refine.BarRefineResult) -> None:
+            if req_seq != self._img_refine_seq or not win.winfo_exists():
                 return
             btn_run_ref.configure(state="normal")
             state["last_result"] = res
@@ -3883,11 +4162,21 @@ class App:
                 foreground="#2f6f52" if ok_flag else "#c5221f",
             )
 
-        def _on_refine_err(b_idx: int, err: str) -> None:
-            if not win.winfo_exists():
+        def _on_refine_err(req_seq: int, b_idx: int, err: str) -> None:
+            if req_seq != self._img_refine_seq or not win.winfo_exists():
                 return
             btn_run_ref.configure(state="normal")
             lbl_res_info.configure(text=f"第 {b_idx + 1} 节重识失败：{err[:140]}", foreground="#c5221f")
+
+        def _on_img_close() -> None:
+            self._img_refine_seq += 1
+            self._img_win = None
+            self._img_win_ctrl = None
+            self._img_photo = None
+            state["raw_img"] = None
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", _on_img_close)
 
         btn_prev_p.configure(command=lambda: _load_page(state["page_idx"] - 1))
         btn_next_p.configure(command=lambda: _load_page(state["page_idx"] + 1))
@@ -3927,13 +4216,19 @@ class App:
         self._refresh_notation()
 
     def _active_lyric_note(self) -> jianpu.Note | None:
-        if self.sel_note is not None and self.sel_note.voice != "LH" and self.sel_note.pitches:
-            return self.sel_note
-        if self.sel_lyric_note is not None and self.sel_lyric_note.voice != "LH" and self.sel_lyric_note.pitches:
-            return self.sel_lyric_note
         score = self.view_score or self.score
         if score is None:
             return None
+        if (self.sel_target == "lyric" and self.sel_lyric_note is not None
+                and self.sel_lyric_note in score.notes
+                and self.sel_lyric_note.voice != "LH" and self.sel_lyric_note.pitches):
+            return self.sel_lyric_note
+        if (self.sel_note is not None and self.sel_note in score.notes
+                and self.sel_note.voice != "LH" and self.sel_note.pitches):
+            return self.sel_note
+        if (self.sel_lyric_note is not None and self.sel_lyric_note in score.notes
+                and self.sel_lyric_note.voice != "LH" and self.sel_lyric_note.pitches):
+            return self.sel_lyric_note
         spans = self._bar_spans(score)
         if 0 <= self.sel_bar < len(spans):
             lo, hi, _m = spans[self.sel_bar]
@@ -3942,9 +4237,10 @@ class App:
                 return ns[0]
         return None
 
-    def _apply_note_lyric(self, advance: bool = True) -> None:
+    def _apply_note_lyric(self, advance: bool = True,
+                          note_override: jianpu.Note | None = None) -> None:
         score = self.view_score or self.score
-        note = self._active_lyric_note()
+        note = note_override if (note_override is not None and score is not None and note_override in score.notes) else self._active_lyric_note()
         if score is None or note is None:
             messagebox.showinfo("提示", "请先点击选择一个主旋律音符或歌词位置。")
             return
@@ -3986,10 +4282,13 @@ class App:
                 if self._active_tab_kind() == "pure":
                     self.sel_note = nxt
                 self.sel_bar = jianpu.bar_index_of(self._bar_spans(score), nxt.start)
+            else:
+                self.sel_bar = jianpu.bar_index_of(self._bar_spans(score), note.start)
         else:
             self.sel_lyric_note = note
             if self._active_tab_kind() == "pure":
                 self.sel_note = note
+            self.sel_bar = jianpu.bar_index_of(self._bar_spans(score), note.start)
         self._after_mutation(score)
         if self._active_tab_kind() == "pure":
             self.pure_lyr_entry.focus_set()
@@ -4003,7 +4302,7 @@ class App:
         note.lyrics.pop(int(verse), None)
         self._after_mutation(score)
         self._log(f"已删掉第 {verse} 段此处歌词。")
-        self.pure_notation.canvas.focus_set()
+        self._active_canvas().canvas.focus_set()
 
     def _delete_current_lyric(self) -> None:
         """一键直接删掉当前选中音符/歌词位置的这个字（不动音符）。"""
@@ -4033,13 +4332,15 @@ class App:
             self._log("已到达首/尾音符或此处无字可移。")
             return
         self.sel_lyric_note = dst
-        self.sel_note = dst
+        if self._active_tab_kind() == "pure":
+            self.sel_note = dst
         self.sel_target = "lyric"
         self.sel_verse = v
         self.sel_bar = jianpu.bar_index_of(self._bar_spans(score), dst.start)
         self._after_mutation(score)
-        self.pure_notation.scroll_to_item("lyric", (dst, v))
-        self.pure_notation.canvas.focus_set()
+        cvs = self._active_canvas()
+        cvs.scroll_to_item("lyric", (dst, v))
+        cvs.canvas.focus_set()
         self._log(f"已将单字{'右移一音 →' if delta > 0 else '← 左移一音'}（支持 Ctrl+Z 撤销）。")
 
     def _close_inline_lyric_editor(self) -> None:
@@ -4093,7 +4394,7 @@ class App:
             self._apply_note_lyric(advance=advance)
             cvs.focus_set()
 
-        def _cancel(_e=None) -> None:
+        def _cancel(_e=None) -> str:
             committed["done"] = True
             try:
                 cvs.delete(win_id)
@@ -4101,8 +4402,9 @@ class App:
                 pass
             self._close_inline_lyric_editor()
             cvs.focus_set()
+            return "break"
 
-        ent.bind("<Return>", lambda _e: _commit(advance=True))
+        ent.bind("<Return>", lambda _e: (_commit(advance=True), "break")[1])
         ent.bind("<Tab>", lambda _e: (_commit(advance=True), "break")[1])
         ent.bind("<Escape>", _cancel)
         ent.bind("<FocusOut>", lambda _e: _commit(advance=False))
@@ -4124,9 +4426,10 @@ class App:
         if val is None:
             return
         self.sel_lyric_note = note
+        self.sel_target = "lyric"
         self.sel_verse = int(verse)
         self.pure_lyr_var.set(val)
-        self._apply_note_lyric(advance=False)
+        self._apply_note_lyric(advance=False, note_override=note)
 
     def _edit_bar_lyrics_dialog(self, bar: int | None = None, verse: int | None = None) -> None:
         score = self.view_score or self.score
@@ -4384,6 +4687,57 @@ class App:
         ttk.Button(bot, text="⬇ 下载 PDF 打印谱", style="Accent.TButton",
                    command=lambda: _download("pdf")).pack(side="right", padx=(4, 0))
 
+        def _finish_ui(req_seq: int, pages: list[str], err: str,
+                       inc_a: bool, n_bars: int, n_lyrs: int, run_dir: str) -> None:
+            if req_seq != self._full_preview_seq:
+                if os.path.isdir(run_dir):
+                    shutil.rmtree(run_dir, ignore_errors=True)
+                return
+            state["rendering"] = False
+            if not win.winfo_exists():
+                return
+            if err:
+                status_lbl.configure(text=f"预览失败：{err[:120]}", foreground="#b03a2e")
+            else:
+                cvs.delete("all")
+                state["photos"].clear()
+                y_cur = 18
+                max_w = 0
+                for idx_p, p_path in enumerate(pages, 1):
+                    try:
+                        ph = tk.PhotoImage(file=p_path)
+                    except tk.TclError:
+                        continue
+                    state["photos"].append(ph)
+                    pw, ph_h = ph.width(), ph.height()
+                    max_w = max(max_w, pw + 44)
+                    x0 = 22
+                    # 纸张阴影与白底
+                    cvs.create_rectangle(x0 + 4, y_cur + 4, x0 + pw + 4, y_cur + ph_h + 4,
+                                         fill="#bec6d0", outline="")
+                    cvs.create_rectangle(x0, y_cur, x0 + pw, y_cur + ph_h,
+                                         fill="#ffffff", outline="#c6cdd6")
+                    cvs.create_image(x0, y_cur, anchor="nw", image=ph)
+                    if len(pages) > 1:
+                        cvs.create_text(x0 + pw - 8, y_cur + ph_h + 12, anchor="e",
+                                        text=f"第 {idx_p} / {len(pages)} 页",
+                                        font=FONT_UI_S, fill="#5b6570")
+                        y_cur += ph_h + 32
+                    else:
+                        y_cur += ph_h + 22
+                cvs.configure(scrollregion=(0, 0, max(600, max_w), max(400, y_cur)))
+                status_lbl.configure(
+                    text=f"已就绪：共 {len(pages)} 页｜{n_bars} 小节｜{n_lyrs} 处歌词"
+                         f"{'｜含完整即兴伴奏' if inc_a else '｜仅旋律'}（修改器改完可随时刷新）",
+                    foreground="#2f6f52",
+                )
+            prev_dir = state.get("last_run_dir")
+            if prev_dir and prev_dir != run_dir and os.path.isdir(prev_dir):
+                shutil.rmtree(prev_dir, ignore_errors=True)
+            state["last_run_dir"] = run_dir
+            if state["pending_rerender"]:
+                _render_async()
+
         def _render_async() -> None:
             if not win.winfo_exists():
                 return
@@ -4397,8 +4751,7 @@ class App:
             state["pending_rerender"] = False
             view_k, paper_k, inc_a, inc_c, inc_l = _opts_now()
             dpi = zoom_steps[state["zoom_idx"]]
-            pct = int(round(dpi / 1.0))
-            lbl_zoom.configure(text=f"清晰度 {pct}%")
+            lbl_zoom.configure(text=f"清晰度 {dpi}%")
             status_lbl.configure(text="正在排版渲染完整伴奏谱预览…", foreground="#2c5f8a")
             win.title(f"完整伴奏谱预览与下载 — {sc_now.title or '未命名'}")
 
@@ -4406,10 +4759,14 @@ class App:
             sc_snap = copy.deepcopy(sc_now)
             harm_snap = copy.deepcopy(harmony_now)
             lh_snap = copy.deepcopy(lh_now) if inc_a else None
+            n_bars = len(jianpu.bar_spans_of(sc_snap))
+            n_lyrs = sum(len(n.lyrics) for n in sc_snap.notes if n.voice != "LH" and n.lyrics)
 
             if not self._full_preview_dir or not os.path.isdir(self._full_preview_dir):
                 self._full_preview_dir = tempfile.mkdtemp(prefix="h2b_prev_")
-            run_dir = os.path.join(self._full_preview_dir, f"r_{id(sc_snap)}_{dpi}")
+            self._full_preview_seq += 1
+            req_seq = self._full_preview_seq
+            run_dir = os.path.join(self._full_preview_dir, f"r_{req_seq}_{dpi}")
 
             def _worker() -> None:
                 try:
@@ -4424,55 +4781,7 @@ class App:
                 except Exception as e:               # noqa: BLE001
                     pages = []
                     err = str(e)
-
-                def _finish_ui() -> None:
-                    state["rendering"] = False
-                    if not win.winfo_exists():
-                        return
-                    if err:
-                        status_lbl.configure(text=f"预览失败：{err[:120]}", foreground="#b03a2e")
-                    else:
-                        cvs.delete("all")
-                        state["photos"].clear()
-                        y_cur = 18
-                        max_w = 0
-                        for idx_p, p_path in enumerate(pages, 1):
-                            try:
-                                ph = tk.PhotoImage(file=p_path)
-                            except tk.TclError:
-                                continue
-                            state["photos"].append(ph)
-                            pw, ph_h = ph.width(), ph.height()
-                            max_w = max(max_w, pw + 44)
-                            x0 = 22
-                            # 纸张阴影与白底
-                            cvs.create_rectangle(x0 + 4, y_cur + 4, x0 + pw + 4, y_cur + ph_h + 4,
-                                                 fill="#bec6d0", outline="")
-                            cvs.create_rectangle(x0, y_cur, x0 + pw, y_cur + ph_h,
-                                                 fill="#ffffff", outline="#c6cdd6")
-                            cvs.create_image(x0, y_cur, anchor="nw", image=ph)
-                            if len(pages) > 1:
-                                cvs.create_text(x0 + pw - 8, y_cur + ph_h + 12, anchor="e",
-                                                text=f"第 {idx_p} / {len(pages)} 页",
-                                                font=FONT_UI_S, fill="#5b6570")
-                                y_cur += ph_h + 32
-                            else:
-                                y_cur += ph_h + 22
-                        cvs.configure(scrollregion=(0, 0, max(600, max_w), max(400, y_cur)))
-                        n_bars = len(jianpu.bar_spans_of(sc_snap))
-                        n_lyrs = sum(len(n.lyrics) for n in sc_snap.notes if n.voice != "LH" and n.lyrics)
-                        status_lbl.configure(
-                            text=f"已就绪：共 {len(pages)} 页｜{n_bars} 小节｜{n_lyrs} 处歌词"
-                                 f"{'｜含完整即兴伴奏' if inc_a else '｜仅旋律'}（修改器改完可随时刷新）",
-                            foreground="#2f6f52",
-                        )
-                    if state["pending_rerender"]:
-                        _render_async()
-
-                try:
-                    win.after(0, _finish_ui)
-                except tk.TclError:
-                    pass
+                self.q.put(("full_preview_done", req_seq, pages, err, inc_a, n_bars, n_lyrs, run_dir))
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -4487,12 +4796,21 @@ class App:
             bv.trace_add("write", lambda *_a: _render_async())
 
         def _on_prev_close() -> None:
+            if self._full_preview_job:
+                try:
+                    self.root.after_cancel(self._full_preview_job)
+                except tk.TclError:
+                    pass
+                self._full_preview_job = None
+            self._full_preview_seq += 1
+            state["photos"].clear()
             self._full_preview_win = None
             self._full_preview_state = None
             win.destroy()
 
         win.protocol("WM_DELETE_WINDOW", _on_prev_close)
         state["render_fn"] = _render_async
+        state["on_done"] = _finish_ui
         self._full_preview_state = state
         _render_async()
 
@@ -4558,55 +4876,88 @@ class App:
         if bar not in custom:
             return
         self._push_undo()
-        bl = self._bar_len()
-        lo, hi = bar * bl, (bar + 1) * bl
-        score.notes = [
-            n for n in score.notes
-            if not (n.voice == "LH" and lo - 1e-5 <= n.start < hi - 1e-5)
-        ]
-        score.lh_custom_bars.discard(bar)
-        # 若没有手工左手小节了，清空残留的 LH 占位休止符
-        if not score.lh_custom_bars and not any(n.voice == "LH" and n.pitches for n in score.notes):
-            score.notes = [n for n in score.notes if n.voice != "LH"]
-        if self.sel_note is not None and self.sel_note not in score.notes:
-            self.sel_note = None
+        self._clear_custom_lh_bar(score, bar)
         self.sel_lh_auto = None
         self._after_mutation(score)
         self._log(f"已还原第 {bar + 1} 小节左手为自动伴奏。")
 
     def transpose_dialog(self) -> None:
-        """自定义整体移调/移八度弹窗（支持输入正负半音数，如 -12、+12、-2、+3）。"""
-        scope_name = self.shift_scope_var.get()
-        val = simpledialog.askinteger(
-            "整体移动 / 移调",
-            f"当前范围：{scope_name}\n"
-            "输入移动半音数（-12=降八度，+12=升八度，-2=降大二度，+2=升大二度）：",
-            initialvalue=-12, minvalue=-24, maxvalue=24, parent=self.root)
-        if val is None or val == 0:
+        """自定义整体移调/移八度弹窗（支持选择范围 整曲/仅右手/仅左手 与正负半音数）。"""
+        score = self.view_score or self.score
+        if score is None or not score.notes:
+            messagebox.showinfo("提示", "请先载入或录入曲谱。")
             return
-        self.transpose_all(int(val))
+        in_accomp = (self._active_tab_kind() == "accomp")
+        dlg = tk.Toplevel(self.root)
+        dlg.title("整体移动 / 移调")
+        dlg.resizable(False, False)
+        self._attach_owned_window(dlg)
+        dlg.grab_set()
+        res_box: dict[str, object] = {}
 
-    def transpose_all(self, semitones: int, scope: str | None = None) -> None:
-        """整体移八度或整体移调（支持 整曲 / 仅右手 / 仅左手，支持撤销）。"""
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        v_scope = tk.StringVar(value="左手" if in_accomp else "整曲")
+        v_semi = tk.StringVar(value="-12")
+
+        ttk.Label(frm, text="作用范围：").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            frm, textvariable=v_scope, state="readonly", width=16,
+            values=[x[0] for x in SHIFT_SCOPE_ITEMS],
+        ).grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(frm, text="移动半音数：").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Spinbox(frm, from_=-24, to=24, textvariable=v_semi, width=16).grid(
+            row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(
+            frm, text="说明：-12=降八度，+12=升八度，-2=降大二度，+2=升大二度",
+            font=FONT_UI_S, foreground="#5b6570",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 8))
+
+        def _ok() -> None:
+            try:
+                semi = max(-24, min(24, int(v_semi.get().strip())))
+            except ValueError:
+                messagebox.showerror("输入有误", "请输入 -24 到 +24 之间的整数半音数。", parent=dlg)
+                return
+            res_box["ok"] = True
+            res_box["semi"] = semi
+            res_box["scope"] = SHIFT_SCOPE_MAP.get(v_scope.get(), "all")
+            dlg.destroy()
+
+        bf = ttk.Frame(frm)
+        bf.grid(row=3, column=0, columnspan=2)
+        ttk.Button(bf, text="应用移调", style="Accent.TButton", command=_ok).pack(side="left", padx=4)
+        ttk.Button(bf, text="取消", command=dlg.destroy).pack(side="left", padx=4)
+        dlg.bind("<Return>", lambda _e: _ok())
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        self.root.wait_window(dlg)
+        if not res_box.get("ok") or int(res_box["semi"]) == 0:  # type: ignore[arg-type]
+            return
+        self.transpose_all(int(res_box["semi"]), str(res_box["scope"]))  # type: ignore[arg-type]
+
+    def transpose_all(self, semitones: int, scope: str = "all") -> None:
+        """整体移八度或整体移调（支持 整曲 / 仅右手 / 仅左手，同步移倚音，支持撤销）。"""
         score = self.view_score or self.score
         if score is None or not score.notes:
             return
         delta = int(semitones)
         if delta == 0:
             return
-        sc = scope or SHIFT_SCOPE_MAP.get(self.shift_scope_var.get(), "all")
+        sc = scope or "all"
+        if sc in ("all", "rh") and not self._guard_rh_edit("移调原谱"):
+            return
         is_octave = (delta % 12 == 0)
 
         rh_notes = [n for n in score.notes if n.voice != "LH"]
         lh_notes = [n for n in score.notes if n.voice == "LH"]
 
-        # 音域安全检查，避免音程被边界压扁
+        # 音域安全检查（含倚音），避免音程被边界压扁
         check_notes: list[jianpu.Note] = []
         if sc in ("all", "rh"):
             check_notes.extend(rh_notes)
         if sc in ("all", "lh"):
             check_notes.extend(lh_notes)
-        all_p = [p for n in check_notes for p in n.pitches]
+        all_p = [p for n in check_notes for p in (list(n.pitches) + list(getattr(n, "grace", None) or []))]
         if all_p:
             if min(all_p) + delta < 21 or max(all_p) + delta > 108:
                 direction = "下降" if delta < 0 else "升高"
@@ -4631,10 +4982,14 @@ class App:
             for n in rh_notes:
                 if n.pitches:
                     n.pitches = [p + delta for p in n.pitches]
+                if getattr(n, "grace", None):
+                    n.grace = [gp + delta for gp in n.grace]
         if sc in ("all", "lh"):
             for n in lh_notes:
                 if n.pitches:
                     n.pitches = [p + delta for p in n.pitches]
+                if getattr(n, "grace", None):
+                    n.grace = [gp + delta for gp in n.grace]
             if is_octave:
                 score.lh_shift = new_lh_shift
 
@@ -4704,54 +5059,125 @@ class App:
         self.preview.play_note(new_n.pitches)
 
     def _insert_empty_bar(self, bar: int) -> None:
+        if not self._guard_rh_edit("插入空小节"):
+            return
         score = self.view_score or self.score
         if score is None:
             return
+        spans = list(jianpu.bar_spans_of(score))
+        b = max(0, min(len(spans), int(bar)))
+        ins_meter = spans[b][2] if b < len(spans) else score.meter
+        ins_bl = round(ins_meter[0] * 4.0 / max(ins_meter[1], 1), 6)
+        cut = spans[b][0] if b < len(spans) else (spans[-1][1] if spans else 0.0)
         self._push_undo()
-        bl = self._bar_len()
-        cut = round(bar * bl, 6)
         for m in score.notes:
             if m.start >= cut - 1e-5:
-                m.start = round(m.start + bl, 6)
+                m.start = round(m.start + ins_bl, 6)
+        score.bar_spans = (
+            spans[:b]
+            + [(round(cut, 6), round(cut + ins_bl, 6), ins_meter)]
+            + [(round(s_lo + ins_bl, 6), round(s_hi + ins_bl, 6), s_bm)
+               for s_lo, s_hi, s_bm in spans[b:]]
+        )
         score.lh_custom_bars = {
-            (b + 1 if b >= bar else b) for b in score.lh_custom_bars
+            (idx + 1 if idx >= b else idx) for idx in score.lh_custom_bars
         }
-        score.notes.append(jianpu.Note(cut, bl, [], "RH"))
+        if score.endings:
+            score.endings = {
+                (k + 1 if k >= b else k): v for k, v in score.endings.items()
+            }
+        if score.bar_styles:
+            score.bar_styles = {
+                (k + 1 if (k > b or (k == b and st in ("|:", ":||:"))) else k): st
+                for k, st in score.bar_styles.items()
+            }
+        if score.sections:
+            score.sections = [
+                (round(sb + ins_bl, 6) if sb >= cut - 1e-5 else sb, sn)
+                for sb, sn in score.sections
+            ]
+        score.notes.append(jianpu.Note(round(cut, 6), ins_bl, [], "RH"))
         score.notes.sort(key=lambda m: (m.voice, m.start, m.dur))
-        self.harmony = None
+        if self.harmony and len(self.harmony) == len(spans):
+            ref_ch = self.harmony[min(b, len(self.harmony) - 1)]
+            self.harmony.insert(b, list(ref_ch))
+        else:
+            self.harmony = None
+        self.sel_bar = b
         self.sel_lh_auto = None
         self._after_mutation(score)
-        self._log(f"已在第 {bar + 1} 小节前插入空小节。")
+        self._log(f"已在第 {b + 1} 小节前插入空小节。")
 
     def _delete_bar(self, bar: int) -> None:
+        if not self._guard_rh_edit("删除小节"):
+            return
         score = self.view_score or self.score
         if score is None:
             return
-        bars = arrange.bar_count(score)
-        if bars <= 1:
+        spans = list(jianpu.bar_spans_of(score))
+        if len(spans) <= 1:
             messagebox.showinfo("提示", "至少需要保留 1 个小节。")
             return
+        b = max(0, min(len(spans) - 1, int(bar)))
+        lo, hi, _bm = spans[b]
+        del_bl = round(hi - lo, 6)
+        has_rh = any(m.voice != "LH" for m in score.notes)
+        has_rem_rh = any(
+            m.voice != "LH" and not (lo - 1e-5 <= m.start < hi - 1e-5)
+            for m in score.notes
+        )
+        if has_rh and not has_rem_rh:
+            messagebox.showinfo("提示", "删除后原谱将没有任何音符，无法删除。")
+            return
         self._push_undo()
-        bl = self._bar_len()
-        lo, hi = bar * bl, (bar + 1) * bl
         kept = []
         for m in score.notes:
             if lo - 1e-5 <= m.start < hi - 1e-5:
                 continue
-            if m.start >= hi - 1e-5:
-                m.start = round(max(0.0, m.start - bl), 6)
+            if m.start < lo - 1e-5 and m.start + m.dur > lo + 1e-5:
+                m.dur = round(max(0.0625, lo - m.start), 6)
+            elif m.start >= hi - 1e-5:
+                m.start = round(max(0.0, m.start - del_bl), 6)
             kept.append(m)
-        if not any(m.voice != "LH" for m in kept):
-            return
         score.notes = kept
+        score.bar_spans = (
+            spans[:b]
+            + [(round(max(0.0, s_lo - del_bl), 6), round(max(0.0625, s_hi - del_bl), 6), s_bm)
+               for s_lo, s_hi, s_bm in spans[b + 1:]]
+        )
         score.lh_custom_bars = {
-            (b - 1 if b > bar else b) for b in score.lh_custom_bars if b != bar
+            (idx - 1 if idx > b else idx) for idx in score.lh_custom_bars if idx != b
         }
+        if score.endings:
+            score.endings = {
+                (k - 1 if k > b else k): v for k, v in score.endings.items() if k != b
+            }
+        if score.bar_styles:
+            new_st: dict[int, str] = {}
+            for k, st in score.bar_styles.items():
+                if k == b and st == "|:":
+                    continue
+                if k == b + 1 and st in (":|", "||", ":||:"):
+                    continue
+                nk = k - 1 if k > b else k
+                new_st[nk] = st
+            score.bar_styles = new_st
+        if score.sections:
+            score.sections = [
+                (round(max(0.0, sb - del_bl), 6) if sb >= hi - 1e-5 else sb, sn)
+                for sb, sn in score.sections
+                if not (lo - 1e-5 <= sb < hi - 1e-5)
+            ]
+        if self.harmony and b < len(self.harmony):
+            self.harmony.pop(b)
+        else:
+            self.harmony = None
         self.sel_note = None
         self.sel_lh_auto = None
-        self.harmony = None
+        self.sel_lyric_note = None
+        self.sel_bar = min(b, max(0, len(score.bar_spans) - 1))
         self._after_mutation(score)
-        self._log(f"已删除第 {bar + 1} 小节。")
+        self._log(f"已删除第 {b + 1} 小节。")
 
     def _set_note_degree(self, deg: int) -> None:
         """1 键改音级 0..7（①原谱页改原谱；②伴奏页严格仅改左手伴奏，不触碰原谱）。"""
@@ -4769,6 +5195,7 @@ class App:
             self._push_undo()
             n = self._materialize_lh_bar(bar_i, span_i, push_undo=False)
             if n is None:
+                self._undo_stack.pop()
                 return
             pushed = True
         else:
@@ -4780,6 +5207,7 @@ class App:
                 n = self.sel_note
                 if n is None:
                     return
+                pushed = True
         if not pushed:
             self._push_undo()
         if deg == 0:
@@ -4881,9 +5309,6 @@ class App:
         if self.sel_target == "lyric":
             self._move_single_lyric(delta)
 
-    def _step_select(self, delta: int) -> None:
-        self._nav_move("right" if delta >= 0 else "left")
-
     def _toggle_preview(self) -> None:
         if self.audio_preview.playing():
             self._stop_preview()
@@ -4952,13 +5377,22 @@ class App:
                 # 绝不能把属于下一小节的续音段算进本小节（否则正常小节会被误判超拍）
                 seg_dur = max(0.0625, round(hi - n.start, 6))
                 tail_tie = True
-            pieces = jianpu._format_token(base, seg_dur)
-            for pi, (d, piece) in enumerate(pieces):
-                p_txt = (pre if pi == 0 else "") + piece + (suf if pi == len(pieces) - 1 else "")
-                if tail_tie and pi == len(pieces) - 1 and not p_txt.endswith("~"):
+            if getattr(n, "tuplet", 0) == 3:
+                written_d = round(seg_dur * 1.5, 6)
+                pieces = jianpu._format_token(base, written_d)
+                p_txt = " ".join(p for _, p in pieces)
+                if tail_tie and not p_txt.endswith("~"):
                     p_txt += "~"
-                toks.append(p_txt)
-                total_d += d
+                toks.append(f"3({pre}{p_txt}{suf})")
+                total_d += seg_dur
+            else:
+                pieces = jianpu._format_token(base, seg_dur)
+                for pi, (d, piece) in enumerate(pieces):
+                    p_txt = (pre if pi == 0 else "") + piece + (suf if pi == len(pieces) - 1 else "")
+                    if tail_tie and pi == len(pieces) - 1 and not p_txt.endswith("~"):
+                        p_txt += "~"
+                    toks.append(p_txt)
+                    total_d += d
         return " ".join(toks), round(total_d, 3)
 
     def _refresh_bar_dock(self) -> None:
@@ -4975,7 +5409,7 @@ class App:
         spans = self._bar_spans(score)
         bars = len(spans)
         b = max(0, min(bars - 1, self.sel_bar))
-        lo, hi, bm = spans[b]
+        _lo, _hi, bm = spans[b]
         expected_bl = bm[0] * 4.0 / max(bm[1], 1)
 
         # ---- ① 原谱编辑器行内速改条（始终只展示纯原谱 RH；超拍直接爆红提示！） ----
@@ -4998,8 +5432,16 @@ class App:
             rh_fg = "#c96a1b"
         self.pure_bar_edit_lbl.configure(text=rh_lbl_txt, foreground=rh_fg)
         self.pure_bar_edit_var.set(rh_tok_str)
-        # 同步当前小节的反复线 & 房子下拉框
-        cur_bl = (getattr(score, "bar_styles", {}) or {}).get(b, "|")
+        # 同步当前小节的反复线 & 房子下拉框（右线 :|/||/:||: 在 b+1，左线 |: 在 b）
+        styles_map = getattr(score, "bar_styles", {}) or {}
+        r_bl = styles_map.get(b + 1, "")
+        l_bl = styles_map.get(b, "")
+        if r_bl in (":|", "||", ":||:"):
+            cur_bl = r_bl
+        elif l_bl == "|:":
+            cur_bl = l_bl
+        else:
+            cur_bl = "|"
         self.pure_barline_var.set(BARLINE_REV.get(cur_bl, BARLINE_ITEMS[0][0]))
         cur_vlt = (getattr(score, "endings", {}) or {}).get(b, "")
         self.pure_volta_var.set(VOLTA_REV.get(cur_vlt, VOLTA_ITEMS[0][0]))
@@ -5024,15 +5466,21 @@ class App:
         self.bar_edit_lbl.configure(text=lh_lbl_txt, foreground=lh_fg)
         self.bar_edit_var.set(lh_tok_str)
 
-        # 填充调内常用和弦下拉选项 + 当前小节和弦
-        mode, tonic = arrange.detect_mode(score)
-        pool = arrange.diatonic_minor(tonic) if mode == "minor" else arrange.diatonic(tonic)
-        names = [c.name for c in pool]
-        dom_idx = 5 if mode == "minor" else 4
-        if dom_idx < len(pool):
-            d7 = pool[dom_idx].name + "7"
-            if d7 not in names:
-                names.append(d7)
+        # 填充调内常用和弦下拉选项（按谱面特征缓存，避免每次方向键选音都重跑 detect_mode）
+        rh_cnt = sum(1 for n in score.notes if n.voice != "LH" and n.pitches)
+        cache_key = f"{score.key}|{rh_cnt}|{score.meter}"
+        if self._chord_pool_cache is None or self._chord_pool_cache[0] != cache_key:
+            mode, tonic = arrange.detect_mode(score)
+            pool = arrange.diatonic_minor(tonic) if mode == "minor" else arrange.diatonic(tonic)
+            names = [c.name for c in pool]
+            dom_idx = 5 if mode == "minor" else 4
+            if dom_idx < len(pool):
+                d7 = pool[dom_idx].name + "7"
+                if d7 not in names:
+                    names.append(d7)
+            self._chord_pool_cache = (cache_key, names)
+        else:
+            names = self._chord_pool_cache[1]
         self.bar_chord_box.configure(values=names)
         if self.harmony and b < len(self.harmony):
             self.bar_chord_var.set("/".join(c.name for c in self.harmony[b]))
@@ -5047,14 +5495,14 @@ class App:
         raw = self.bar_edit_var.get().strip()
         if not raw:
             return
+        b = max(0, self.sel_bar)
+        lo, hi, bm = self._bar_bounds(b, score)
         probe = jianpu.parse(
-            f"@key {score.key}\n@octave {score.octave}\n@meter {score.meter[0]}/{score.meter[1]}\n{raw}\n"
+            f"@key {score.key}\n@octave {score.octave}\n@meter {bm[0]}/{bm[1]}\n{raw}\n"
         )
         if not probe.notes:
             messagebox.showerror("格式有误", f"无法解析本小节左手简谱：{raw}")
             return
-        b = max(0, self.sel_bar)
-        lo, hi, _bm = self._bar_bounds(b, score)
         voice = "LH"
 
         self._push_undo()
@@ -5063,17 +5511,19 @@ class App:
             if not (m.voice == "LH" and lo - 1e-5 <= m.start < hi - 1e-5)
         ]
         new_notes = []
-        for pn in probe.notes:
-            nn = jianpu.Note(round(lo + pn.start, 6), pn.dur, list(pn.pitches), voice)
+        for idx_p, pn in enumerate(probe.notes):
+            nn = jianpu.Note(round(lo + idx_p * 1e-4, 6), pn.dur, list(pn.pitches), voice)
             new_notes.append(nn)
         score.lh_custom_bars.add(b)
         kept.extend(new_notes)
-        kept.sort(key=lambda m: (m.voice, m.start, m.dur))
         score.notes = kept
+        actual_len, exp_bl = self._repack_bar(score, b, "LH")
         self.sel_note = new_notes[0] if new_notes else None
         self.sel_voice = "LH"
         self.sel_lh_auto = None
         self._after_mutation(score)
+        if actual_len > exp_bl + 0.04:
+            self._log(f"⚠ 第 {b + 1} 小节左手超拍 ({actual_len:g}/{exp_bl:g} 拍)，已自动收拢在本小节内以防丢音。")
         if self.sel_note and self.sel_note.pitches:
             self.preview.play_note(self.sel_note.pitches)
         self.notation.canvas.focus_set()
@@ -5098,19 +5548,13 @@ class App:
             messagebox.showerror("和弦有误", str(e))
             return
         self._push_undo()
+        self._dirty = True
+        self._stop_preview(silent=True)
         self.harmony[b] = new_chords
         score = self.view_score or self.score
         synced_lh = False
         if score is not None and b in arrange.custom_lh_bars_of(score):
-            bl = self._bar_len()
-            lo, hi = b * bl, (b + 1) * bl
-            score.notes = [
-                n for n in score.notes
-                if not (n.voice == "LH" and lo - 1e-5 <= n.start < hi - 1e-5)
-            ]
-            score.lh_custom_bars.discard(b)
-            if self.sel_note is not None and self.sel_note not in score.notes:
-                self.sel_note = None
+            self._clear_custom_lh_bar(score, b)
             self._sync_text_from_score(score)
             synced_lh = True
         self.sel_lh_auto = None
@@ -5118,12 +5562,13 @@ class App:
         self._update_note_tools()
         self._refresh_notation()
         self._schedule_preview_refresh()
+        self._update_window_title()
         self._log(f"第 {b + 1} 小节和弦改为 {'/'.join(c.name for c in new_chords)}"
                   + ("（左手已同步为新和弦）" if synced_lh else ""))
         self._maybe_auto_listen(b, 1)
         self.notation.canvas.focus_set()
 
-    def _set_note_dur(self, new_dur: float) -> None:
+    def _set_note_dur(self, new_dur: float, already_pushed: bool = False) -> None:
         """直接设置选中音符的时值（64分/32分/16分/8分/4分/2分/全），严锁当前小节绝不往后推，超拍爆红！"""
         score = self.view_score or self.score
         if score is None:
@@ -5132,18 +5577,29 @@ class App:
         if in_accomp and self.sel_note is not None and self.sel_note.voice != "LH":
             self._guard_rh_edit("修改原谱时值")
             return
-        pushed = False
+        pushed = already_pushed
+        snap_mat = None
         if self.sel_lh_auto is not None:
-            self._push_undo()
-            pushed = True
+            snap_mat = (copy.deepcopy(score.notes), set(score.lh_custom_bars), self.sel_lh_auto)
+            if not pushed:
+                self._push_undo()
+                pushed = True
             n = self._materialize_lh_bar(self.sel_lh_auto[0], self.sel_lh_auto[1], push_undo=False)
         else:
             n = self.sel_note
         if n is None or n not in score.notes:
+            if snap_mat is not None:
+                score.notes, score.lh_custom_bars, self.sel_lh_auto = snap_mat
+                self.sel_note = None
+                if pushed and not already_pushed and self._undo_stack:
+                    self._undo_stack.pop()
             return
         old = float(n.dur)
         if abs(float(new_dur) - old) < 1e-6:
-            if pushed:
+            if snap_mat is not None:
+                score.notes, score.lh_custom_bars, self.sel_lh_auto = snap_mat
+                self.sel_note = None
+            if pushed and not already_pushed and self._undo_stack:
                 self._undo_stack.pop()
             return
         if not pushed:
@@ -5166,10 +5622,15 @@ class App:
         if self._active_tab_kind() == "accomp" and self.sel_note is not None and self.sel_note.voice != "LH":
             self._guard_rh_edit("修改原谱附点")
             return
+        pushed = False
         n = self.sel_note
         if self.sel_lh_auto is not None:
-            n = self._materialize_lh_bar(self.sel_lh_auto[0], self.sel_lh_auto[1], push_undo=True)
+            self._push_undo()
+            pushed = True
+            n = self._materialize_lh_bar(self.sel_lh_auto[0], self.sel_lh_auto[1], push_undo=False)
             if n is None:
+                if self._undo_stack:
+                    self._undo_stack.pop()
                 return
         if n is None or n not in score.notes:
             return
@@ -5177,7 +5638,7 @@ class App:
         base = notation._base_dur(cur)
         is_dot = any(abs(cur - bv * 1.5) < 1e-5 for bv in (0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0))
         new_dur = round(base, 6) if is_dot else round(base * 1.5, 6)
-        self._set_note_dur(new_dur)
+        self._set_note_dur(new_dur, already_pushed=pushed)
 
     def _schedule_preview_refresh(self) -> None:
         if self._preview_job:
@@ -5212,23 +5673,18 @@ class App:
             messagebox.showerror("和弦有误", str(e))
             return
         self._push_undo()
+        self._dirty = True
+        self._stop_preview(silent=True)
         self.harmony[bar] = new_chords
         score = self.view_score or self.score
         if score is not None and bar in arrange.custom_lh_bars_of(score):
-            bl = self._bar_len()
-            lo, hi = bar * bl, (bar + 1) * bl
-            score.notes = [
-                n for n in score.notes
-                if not (n.voice == "LH" and lo - 1e-5 <= n.start < hi - 1e-5)
-            ]
-            score.lh_custom_bars.discard(bar)
-            if self.sel_note is not None and self.sel_note not in score.notes:
-                self.sel_note = None
+            self._clear_custom_lh_bar(score, bar)
             self._sync_text_from_score(score)
         self.sel_lh_auto = None
         self._fill_chord_editor()
         self._refresh_preview(redraw_notation=True, trigger_listen=False)
         self._update_note_tools()
+        self._update_window_title()
         self._log(f"第 {bar + 1} 小节和弦改为 {'/'.join(c.name for c in new_chords)}")
         self._maybe_auto_listen(bar, 1)
 
@@ -5375,10 +5831,19 @@ class App:
 
         # 若当前选中的是自动左手和弦，点击任何编辑按钮时自动实体化本小节左手并立即生效
         pushed = False
+        snap_mat = None
         if self.sel_lh_auto is not None:
+            snap_mat = (copy.deepcopy(score.notes), set(score.lh_custom_bars), self.sel_lh_auto)
             self._push_undo()
             pushed = True
             self._materialize_lh_bar(self.sel_lh_auto[0], self.sel_lh_auto[1], push_undo=False)
+
+        def _rollback_mat() -> None:
+            if snap_mat is not None:
+                score.notes, score.lh_custom_bars, self.sel_lh_auto = snap_mat
+                self.sel_note = None
+            if self._undo_stack:
+                self._undo_stack.pop()
 
         if action in ("insert", "insert_before"):
             if not pushed:
@@ -5391,19 +5856,36 @@ class App:
                 ins_dur = float(ref.dur) if ref.dur > 0 else float(self.input_dur or 1.0)
                 voice = ref.voice
                 b = jianpu.bar_index_of(spans, ref.start)
+                lo_b, hi_b, _bm_b = spans[b]
                 pitches = list(ref.pitches) if ref.pitches else [default_pitch - (12 if voice == "LH" else 0)]
-                # 仅在当前小节内目标音前/后插入，严锁小节绝不往后推（超拍则爆红提示）
-                ins_start = round(max(0.0, ref.start - 1e-4) if action == "insert_before" else (ref.start + 1e-4), 6)
-                new_n = jianpu.Note(ins_start, ins_dur, pitches, voice)
+                bar_v_notes = sorted(
+                    (m for m in score.notes if m.voice == voice and lo_b - 1e-5 <= m.start < hi_b - 1e-5),
+                    key=lambda m: (m.start, m.dur),
+                )
+                ref_i = bar_v_notes.index(ref) if ref in bar_v_notes else len(bar_v_notes) - 1
+                new_n = jianpu.Note(round(lo_b, 6), ins_dur, pitches, voice)
+                bar_v_notes.insert(ref_i if action == "insert_before" else ref_i + 1, new_n)
+                for idx_m, bm_n in enumerate(bar_v_notes):
+                    bm_n.start = round(lo_b + idx_m * 1e-4, 6)
             else:
                 voice = self.sel_voice or "RH"
                 b = max(0, min(len(spans) - 1, self.sel_bar))
+                if voice == "LH" and b not in arrange.custom_lh_bars_of(score):
+                    self._materialize_lh_bar(b, 0, push_undo=False)
                 lo_b, hi_b, _bm_b = spans[b]
                 ins_dur = float(self.input_dur or 1.0)
                 p0 = default_pitch - (12 if voice == "LH" else 0)
-                bar_v_notes = [m for m in score.notes if m.voice == voice and lo_b - 1e-5 <= m.start < hi_b - 1e-5]
-                ins_start = round(max((m.start + 1e-4 for m in bar_v_notes), default=lo_b), 6)
-                new_n = jianpu.Note(ins_start, ins_dur, [p0], voice)
+                bar_v_notes = sorted(
+                    (m for m in score.notes if m.voice == voice and lo_b - 1e-5 <= m.start < hi_b - 1e-5),
+                    key=lambda m: (m.start, m.dur),
+                )
+                new_n = jianpu.Note(round(lo_b, 6), ins_dur, [p0], voice)
+                if action == "insert_before":
+                    bar_v_notes.insert(0, new_n)
+                else:
+                    bar_v_notes.append(new_n)
+                for idx_m, bm_n in enumerate(bar_v_notes):
+                    bm_n.start = round(lo_b + idx_m * 1e-4, 6)
                 if voice == "LH":
                     score.lh_custom_bars.add(b)
             score.notes.append(new_n)
@@ -5421,7 +5903,7 @@ class App:
         n = self.sel_note
         if n is None or n not in score.notes:
             if pushed:
-                self._undo_stack.pop()
+                _rollback_mat()
             return
 
         if not pushed:
@@ -5436,28 +5918,13 @@ class App:
             else:
                 shifted = [p + d for p in n.pitches]
                 if min(shifted) < 21 or max(shifted) > 108:
-                    self._undo_stack.pop()
+                    _rollback_mat()
                     return
                 n.pitches = sorted(set(shifted))
             self.preview.play_note(n.pitches)
-        elif action == "natural":
-            if not n.pitches:
-                self._undo_stack.pop()
-                return
-            cleaned = []
-            for p in n.pitches:
-                tok = jianpu.midi_to_token(p, score.key, score.octave)
-                if tok.startswith("#"):
-                    cleaned.append(max(21, p - 1))
-                elif tok.startswith("b"):
-                    cleaned.append(min(108, p + 1))
-                else:
-                    cleaned.append(p)
-            n.pitches = sorted(set(cleaned))
-            self.preview.play_note(n.pitches)
         elif action == "invert":
             if len(n.pitches) < 2:
-                self._undo_stack.pop()
+                _rollback_mat()
                 return
             ps = sorted(n.pitches)
             raised = sorted(ps[1:] + [ps[0] + 12])
@@ -5484,7 +5951,7 @@ class App:
                 smaller = [d for d in steps if d < old - 1e-6]
                 new = smaller[-1] if smaller else old
             if abs(new - old) < 1e-9:
-                self._undo_stack.pop()
+                _rollback_mat()
                 return
             spans = self._bar_spans(score)
             b = jianpu.bar_index_of(spans, n.start)
@@ -5529,6 +5996,7 @@ class App:
 
     def _after_mutation(self, score: jianpu.Score) -> None:
         self._dirty = True
+        self._stop_preview(silent=True)
         self.score = score
         self.view_score = score
         self._reconcile_harmony(score)
@@ -5737,18 +6205,20 @@ class App:
             self._cursor_job = None
 
     def _tick_cursor(self) -> None:
-        if not self.audio_preview.playing():
+        beat = self.audio_preview.current_beat()
+        if beat is None and not self.audio_preview._playing:
             self._cursor_job = None
             self.pure_notation.hide_cursor()
             self.notation.hide_cursor()
             self.preview_state.configure(text="")
             return
-        beat = self.audio_preview.current_beat()
         if beat is not None:
-            in_pure = (self._active_tab_kind() == "pure")
+            tab = self._active_tab_kind()
             if self._preview_intro_beats > 0 and beat < self._preview_intro_beats - 1e-4:
-                self.pure_notation.show_cursor(0, 0.0, scroll=in_pure)
-                self.notation.show_cursor(0, 0.0, scroll=not in_pure)
+                if tab == "pure":
+                    self.pure_notation.show_cursor(0, 0.0, scroll=True)
+                elif tab == "accomp":
+                    self.notation.show_cursor(0, 0.0, scroll=True)
                 self.preview_state.configure(text="🎹 定音前奏中… 准备开口")
             else:
                 mel_beat = max(0.0, beat - self._preview_intro_beats)
@@ -5759,8 +6229,10 @@ class App:
                 frac = max(0.0, min(1.0, (mel_beat - lo) / max(0.25, hi - lo)))
                 vis_bar = bmap[exp_bar] if (bmap and 0 <= exp_bar < len(bmap)) else exp_bar
                 pass_num = (bmap[:exp_bar + 1].count(vis_bar)) if (bmap and 0 <= exp_bar < len(bmap)) else 1
-                self.pure_notation.show_cursor(vis_bar, frac, scroll=in_pure)
-                self.notation.show_cursor(vis_bar, frac, scroll=not in_pure)
+                if tab == "pure":
+                    self.pure_notation.show_cursor(vis_bar, frac, scroll=True)
+                elif tab == "accomp":
+                    self.notation.show_cursor(vis_bar, frac, scroll=True)
                 pass_txt = f"（反复第{pass_num}遍）" if pass_num > 1 else ""
                 self.preview_state.configure(text=f"第 {vis_bar + 1} 小节{pass_txt}")
         self._cursor_job = self.root.after(50, self._tick_cursor)
@@ -5780,17 +6252,16 @@ class App:
     # ------------------------------------------------------------ 编排
 
     def reset_arrange(self, quiet: bool = False) -> None:
-        self._stop_preview(silent=True)
+        if self.busy:
+            if not quiet:
+                messagebox.showinfo("正在忙", "请等当前识别或渲染任务完成。")
+            return
+        self._reset_session_state(clear_source_img=False, clear_undo=True)
         self.score = None
+        self.view_score = None
         self.harmony = None
         self.arranged_source = None
         self.arrange_engine = ""
-        self.sel_note = None
-        self.sel_lh_auto = None
-        self.sel_lyric_note = None
-        self.sel_verse = 1
-        self.sel_voice = "RH"
-        self.arranged_lh_notes = []
         self._set_chord_text("")
         self.arrange_status.configure(text="先点『解析并编排』", foreground="#7a838c")
         self.preview_label.configure(text="编排预览：—")
@@ -5798,11 +6269,22 @@ class App:
         self.btn_midi.configure(state="disabled")
         self.status.configure(text="等待编排")
         self._update_note_tools()
-        self._refresh_notation()
+        self._refresh_notation(force_all=True)
+        self._update_window_title()
         if not quiet:
             self._log("已重置编排。")
 
     def arrange_now(self, force_auto: bool = False, quiet: bool = False) -> None:
+        if self.busy:
+            if not quiet:
+                messagebox.showinfo("正在忙", "请等当前识别或渲染任务完成。")
+            return
+        if self._text_job:
+            try:
+                self.root.after_cancel(self._text_job)
+            except tk.TclError:
+                pass
+            self._text_job = None
         text = self._get_text(self.editor).strip()
         if not text:
             if not quiet:
@@ -5841,6 +6323,7 @@ class App:
         self.score = score
         self.view_score = score
         self.harmony = harmony
+        self._chord_pool_cache = None
         self.arranged_source = text
         self.arrange_engine = engine
         self._fill_chord_editor()
@@ -5929,6 +6412,8 @@ class App:
             pass
         if self._suppress_chord_edit:
             return
+        self._dirty = True
+        self._update_window_title()
         if self._preview_job:
             try:
                 self.root.after_cancel(self._preview_job)
@@ -5982,9 +6467,11 @@ class App:
         self._set_editor(text)
         if self.score is not None:
             self.score.chords_raw = [[c.name for c in bar] for bar in harmony]
+        self._dirty = True
         self.arranged_source = text.strip()
         self.arrange_engine = "谱面 @chords"
         self._refresh_notation()
+        self._update_window_title()
         self._log("已把当前和弦写入谱面 @chords 行。")
 
     # ------------------------------------------------------------ 生成
@@ -5994,13 +6481,7 @@ class App:
             return
         self._stop_preview(silent=True)
         self.stop(silent=True)       # 释放可能占用输出 MP3 的 MCI 句柄
-
-        if self._text_job:
-            try:
-                self.root.after_cancel(self._text_job)
-            except tk.TclError:
-                pass
-            self._on_text_sync()
+        self._flush_pending_text()
 
         if not self.score or not self.harmony:
             self.arrange_now()
@@ -6113,16 +6594,24 @@ class App:
                         self.preview_state.configure(text="试听失败")
                         self._log("试听渲染失败：" + msg)
                 elif kind == "bar_refine_done":
-                    _k, b_idx, res = item
+                    _k, req_seq, b_idx, res = item
                     if self._img_win_ctrl and "on_done" in self._img_win_ctrl:
-                        self._img_win_ctrl["on_done"](b_idx, res)
+                        self._img_win_ctrl["on_done"](req_seq, b_idx, res)
                 elif kind == "bar_refine_error":
-                    _k, b_idx, err = item
+                    _k, req_seq, b_idx, err = item
                     if self._img_win_ctrl and "on_error" in self._img_win_ctrl:
-                        self._img_win_ctrl["on_error"](b_idx, err)
+                        self._img_win_ctrl["on_error"](req_seq, b_idx, err)
+                elif kind == "full_preview_done":
+                    _k, req_seq, pages, err, inc_a, n_bars, n_lyrs, run_dir = item
+                    if self._full_preview_state and "on_done" in self._full_preview_state:
+                        self._full_preview_state["on_done"](
+                            req_seq, pages, err, inc_a, n_bars, n_lyrs, run_dir
+                        )
+                    elif os.path.isdir(run_dir):
+                        shutil.rmtree(run_dir, ignore_errors=True)
         except queue.Empty:
             pass
-        self.root.after(100, self._poll)
+        self._poll_job = self.root.after(100, self._poll)
 
     def _finish(self, res: pipeline.Result) -> None:
         self.busy = False
@@ -6140,6 +6629,7 @@ class App:
             self._log("自检有项目未通过，见右侧指标。")
 
     def export_midi(self) -> None:
+        self._flush_pending_text()
         try:
             harmony = self._read_chord_editor()
             eff_score = self._effective_score(self.score)
@@ -6203,6 +6693,7 @@ class App:
         self._mci("setaudio h2bplay volume to 1000")
         rc, err = self._mci("play h2bplay")
         if rc != 0:
+            self._mci("close h2bplay")
             self._log("播放失败：" + err)
             return
         self._log("播放成品：" + os.path.basename(self.current))
